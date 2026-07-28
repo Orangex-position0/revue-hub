@@ -4,6 +4,7 @@ use tokio::net::TcpListener;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
+mod admin;
 mod config;
 
 #[tokio::main]
@@ -15,14 +16,15 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
 
     tracing::info!(%addr, "starting revue hub");
-    axum::serve(listener, app()).await?;
+    axum::serve(listener, app(config)).await?;
 
     Ok(())
 }
 
-fn app() -> Router {
+fn app(config: config::AppConfig) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .merge(admin::router(config.admin.token))
         .layer(TraceLayer::new_for_http())
 }
 
@@ -55,9 +57,36 @@ mod tests {
 
     use super::*;
 
+    fn test_app() -> Router {
+        app(config::AppConfig {
+            server: config::ServerConfig {
+                addr: "127.0.0.1:3000".parse().unwrap(),
+            },
+            database: config::DatabaseConfig {
+                url: "postgres://test".to_owned(),
+            },
+            redis: config::RedisConfig {
+                url: "redis://test".to_owned(),
+            },
+            admin: config::AdminConfig {
+                token: "test-admin-token".to_owned(),
+            },
+            key_cache: config::KeyCacheConfig {
+                mode: config::KeyCacheMode::Local,
+                local_ttl_seconds: 30,
+            },
+            rate_limit: config::RateLimitConfig {
+                mode: config::RateLimitMode::Local,
+            },
+            seed: config::SeedConfig {
+                path: "config/seed.test.toml".to_owned(),
+            },
+        })
+    }
+
     #[tokio::test]
     async fn healthz_returns_ok() {
-        let response = app()
+        let response = test_app()
             .oneshot(
                 Request::builder()
                     .uri("/healthz")

@@ -3,6 +3,7 @@ use std::{env, fs, net::SocketAddr, path::Path};
 use anyhow::Context;
 use serde::Deserialize;
 
+/// Runtime configuration loaded once from TOML and environment values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
     pub server: ServerConfig,
@@ -14,32 +15,38 @@ pub struct AppConfig {
     pub seed: SeedConfig,
 }
 
+/// HTTP server configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub addr: SocketAddr,
 }
 
+/// PostgreSQL source-of-truth connection settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseConfig {
     pub url: String,
 }
 
+/// Redis connection settings used by cache and distributed rate limit modes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedisConfig {
     pub url: String,
 }
 
+/// Shared admin surface authentication settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminConfig {
     pub token: String,
 }
 
+/// Virtual Key lookup cache settings for the request hot path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyCacheConfig {
     pub mode: KeyCacheMode,
     pub local_ttl_seconds: u64,
 }
 
+/// Virtual Key cache backend mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyCacheMode {
     Off,
@@ -47,17 +54,20 @@ pub enum KeyCacheMode {
     Redis,
 }
 
+/// Requests-per-minute rate limit settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateLimitConfig {
     pub mode: RateLimitMode,
 }
 
+/// Rate limit counter backend mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RateLimitMode {
     Local,
     Redis,
 }
 
+/// Bootstrap seed file settings for demo and local development data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeedConfig {
     pub path: String,
@@ -161,6 +171,7 @@ impl std::str::FromStr for RateLimitMode {
     }
 }
 
+/// Raw TOML configuration shape before defaults and environment overrides.
 #[derive(Debug, Deserialize)]
 struct FileConfig {
     server: Option<FileServerConfig>,
@@ -172,37 +183,44 @@ struct FileConfig {
     seed: Option<FileSeedConfig>,
 }
 
+/// Raw TOML server section.
 #[derive(Debug, Deserialize)]
 struct FileServerConfig {
     addr: Option<String>,
 }
 
+/// Raw TOML PostgreSQL section.
 #[derive(Debug, Deserialize)]
 struct FileDatabaseConfig {
     url: Option<String>,
 }
 
+/// Raw TOML Redis section.
 #[derive(Debug, Deserialize)]
 struct FileRedisConfig {
     url: Option<String>,
 }
 
+/// Raw TOML admin section.
 #[derive(Debug, Deserialize)]
 struct FileAdminConfig {
     token: Option<String>,
 }
 
+/// Raw TOML Virtual Key cache section.
 #[derive(Debug, Deserialize)]
 struct FileKeyCacheConfig {
     mode: Option<String>,
     local_ttl_seconds: Option<u64>,
 }
 
+/// Raw TOML rate limit section.
 #[derive(Debug, Deserialize)]
 struct FileRateLimitConfig {
     mode: Option<String>,
 }
 
+/// Raw TOML bootstrap seed section.
 #[derive(Debug, Deserialize)]
 struct FileSeedConfig {
     path: Option<String>,
