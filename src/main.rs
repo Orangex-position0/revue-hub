@@ -7,6 +7,7 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 
 mod admin;
 mod config;
+mod proxy;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -35,6 +36,7 @@ async fn connect_database(url: &str) -> anyhow::Result<PgPool> {
 fn app(config: config::AppConfig, pool: PgPool) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .merge(proxy::router(pool.clone()))
         .merge(admin::router(config.admin.token, pool))
         .layer(TraceLayer::new_for_http())
 }
