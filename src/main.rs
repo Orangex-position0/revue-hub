@@ -1,5 +1,6 @@
 use axum::{Json, Router, routing::get};
 use serde::Serialize;
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::net::TcpListener;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
@@ -13,18 +14,28 @@ async fn main() -> anyhow::Result<()> {
 
     let config = config::AppConfig::load()?;
     let addr = config.server.addr;
+    let pool = connect_database(&config.database.url).await?;
     let listener = TcpListener::bind(addr).await?;
 
     tracing::info!(%addr, "starting revue hub");
-    axum::serve(listener, app(config)).await?;
+    axum::serve(listener, app(config, pool)).await?;
 
     Ok(())
 }
 
-fn app(config: config::AppConfig) -> Router {
+async fn connect_database(url: &str) -> anyhow::Result<PgPool> {
+    let pool = PgPoolOptions::new()
+        .max_connections(10)
+        .connect(url)
+        .await?;
+    sqlx::migrate!().run(&pool).await?;
+    Ok(pool)
+}
+
+fn app(config: config::AppConfig, pool: PgPool) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
-        .merge(admin::router(config.admin.token))
+        .merge(admin::router(config.admin.token, pool))
         .layer(TraceLayer::new_for_http())
 }
 
@@ -58,30 +69,37 @@ mod tests {
     use super::*;
 
     fn test_app() -> Router {
-        app(config::AppConfig {
-            server: config::ServerConfig {
-                addr: "127.0.0.1:3000".parse().unwrap(),
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://revue_hub:revue_hub@localhost:5432/revue_hub")
+            .unwrap();
+
+        app(
+            config::AppConfig {
+                server: config::ServerConfig {
+                    addr: "127.0.0.1:3000".parse().unwrap(),
+                },
+                database: config::DatabaseConfig {
+                    url: "postgres://test".to_owned(),
+                },
+                redis: config::RedisConfig {
+                    url: "redis://test".to_owned(),
+                },
+                admin: config::AdminConfig {
+                    token: "test-admin-token".to_owned(),
+                },
+                key_cache: config::KeyCacheConfig {
+                    mode: config::KeyCacheMode::Local,
+                    local_ttl_seconds: 30,
+                },
+                rate_limit: config::RateLimitConfig {
+                    mode: config::RateLimitMode::Local,
+                },
+                seed: config::SeedConfig {
+                    path: "config/seed.test.toml".to_owned(),
+                },
             },
-            database: config::DatabaseConfig {
-                url: "postgres://test".to_owned(),
-            },
-            redis: config::RedisConfig {
-                url: "redis://test".to_owned(),
-            },
-            admin: config::AdminConfig {
-                token: "test-admin-token".to_owned(),
-            },
-            key_cache: config::KeyCacheConfig {
-                mode: config::KeyCacheMode::Local,
-                local_ttl_seconds: 30,
-            },
-            rate_limit: config::RateLimitConfig {
-                mode: config::RateLimitMode::Local,
-            },
-            seed: config::SeedConfig {
-                path: "config/seed.test.toml".to_owned(),
-            },
-        })
+            pool,
+        )
     }
 
     #[tokio::test]

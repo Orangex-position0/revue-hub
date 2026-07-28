@@ -4,10 +4,10 @@
 
 **Blocked by:** 02 — Create Admin Security Shell.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Admin APIs can create, edit, list, and disable Providers.
-- [ ] Admin APIs can create, edit, list, and disable Models.
-- [ ] Admin APIs can create, edit, list, and disable Model Deployments.
-- [ ] Model Deployments store Provider, Upstream Model Name, and deterministic priority order.
-- [ ] Provider Secrets are stored as environment variable names, never as secret values.
+- [x] Admin APIs can create, edit, list, and disable Providers.
+- [x] Admin APIs can create, edit, list, and disable Models.
+- [x] Admin APIs can create, edit, list, and disable Model Deployments.
+- [x] Model Deployments store Provider, Upstream Model Name, and deterministic priority order.
+- [x] Provider Secrets are stored as environment variable names, never as secret values.
