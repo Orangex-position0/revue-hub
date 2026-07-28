@@ -4,10 +4,10 @@
 
 **Blocked by:** 03 — Manage Providers, Models, And Deployments.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Creating a Virtual Key returns plaintext once with an `rh_live_` or `rh_test_` prefix.
-- [ ] PostgreSQL stores only the Virtual Key hash and display prefix.
-- [ ] Admin APIs can list Virtual Keys without exposing reusable plaintext keys.
-- [ ] Admin APIs can revoke or regenerate Virtual Keys.
-- [ ] Admin APIs can configure Model Access allow-lists for a Virtual Key.
+- [x] Creating a Virtual Key returns plaintext once with an `rh_live_` or `rh_test_` prefix.
+- [x] PostgreSQL stores only the Virtual Key hash and display prefix.
+- [x] Admin APIs can list Virtual Keys without exposing reusable plaintext keys.
+- [x] Admin APIs can revoke or regenerate Virtual Keys.
+- [x] Admin APIs can configure Model Access allow-lists for a Virtual Key.

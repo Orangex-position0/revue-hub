@@ -13,7 +13,8 @@ use axum::{
     routing::{get, patch, post},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -54,6 +55,22 @@ pub fn router(token: String, pool: PgPool) -> Router {
         .route(
             "/admin/api/model-deployments/{id}/disable",
             post(disable_deployment),
+        )
+        .route(
+            "/admin/api/virtual-keys",
+            get(list_virtual_keys).post(create_virtual_key),
+        )
+        .route(
+            "/admin/api/virtual-keys/{id}/revoke",
+            post(revoke_virtual_key),
+        )
+        .route(
+            "/admin/api/virtual-keys/{id}/regenerate",
+            post(regenerate_virtual_key),
+        )
+        .route(
+            "/admin/api/virtual-keys/{id}/model-access",
+            post(configure_virtual_key_model_access),
         )
         .with_state(state)
 }
@@ -405,6 +422,155 @@ async fn disable_deployment(
     Ok(Json(row))
 }
 
+async fn list_virtual_keys(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<VirtualKey>>, AdminError> {
+    authorize(&state, &headers)?;
+
+    let rows = sqlx::query_as(
+        r#"
+        select id, name, key_prefix, key_kind, revoked_at, created_at, updated_at
+        from virtual_keys
+        order by name
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    Ok(Json(rows))
+}
+
+async fn create_virtual_key(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<VirtualKeySecretResponse>), AdminError> {
+    authorize(&state, &headers)?;
+    let request: CreateVirtualKeyRequest = parse_json(&body)?;
+    validate_name(&request.name)?;
+    validate_key_kind(&request.key_kind)?;
+
+    let secret = new_virtual_key(&request.key_kind);
+    let id = Uuid::now_v7();
+    let mut tx = state.pool.begin().await?;
+
+    let key = sqlx::query_as(
+        r#"
+        insert into virtual_keys (id, name, key_hash, key_prefix, key_kind)
+        values ($1, $2, $3, $4, $5)
+        returning id, name, key_prefix, key_kind, revoked_at, created_at, updated_at
+        "#,
+    )
+    .bind(id)
+    .bind(request.name.trim())
+    .bind(&secret.hash)
+    .bind(&secret.display_prefix)
+    .bind(request.key_kind.trim())
+    .fetch_one(&mut *tx)
+    .await?;
+
+    insert_model_access(&mut tx, id, &request.model_ids).await?;
+    tx.commit().await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(VirtualKeySecretResponse {
+            key,
+            plaintext_key: secret.plaintext,
+            allowed_model_ids: request.model_ids,
+        }),
+    ))
+}
+
+async fn revoke_virtual_key(
+    State(state): State<AdminState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<VirtualKey>, AdminError> {
+    authorize(&state, &headers)?;
+
+    let row = sqlx::query_as(
+        r#"
+        update virtual_keys
+        set revoked_at = coalesce(revoked_at, now()), updated_at = now()
+        where id = $1
+        returning id, name, key_prefix, key_kind, revoked_at, created_at, updated_at
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or(AdminError::NotFound)?;
+
+    Ok(Json(row))
+}
+
+async fn regenerate_virtual_key(
+    State(state): State<AdminState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<VirtualKeySecretResponse>, AdminError> {
+    authorize(&state, &headers)?;
+
+    let current: VirtualKey = sqlx::query_as(
+        r#"
+        select id, name, key_prefix, key_kind, revoked_at, created_at, updated_at
+        from virtual_keys
+        where id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or(AdminError::NotFound)?;
+
+    let secret = new_virtual_key(&current.key_kind);
+    let key = sqlx::query_as(
+        r#"
+        update virtual_keys
+        set key_hash = $2, key_prefix = $3, updated_at = now()
+        where id = $1
+        returning id, name, key_prefix, key_kind, revoked_at, created_at, updated_at
+        "#,
+    )
+    .bind(id)
+    .bind(&secret.hash)
+    .bind(&secret.display_prefix)
+    .fetch_one(&state.pool)
+    .await?;
+
+    Ok(Json(VirtualKeySecretResponse {
+        key,
+        plaintext_key: secret.plaintext,
+        allowed_model_ids: allowed_model_ids(&state.pool, id).await?,
+    }))
+}
+
+async fn configure_virtual_key_model_access(
+    State(state): State<AdminState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<VirtualKeyAccessResponse>, AdminError> {
+    authorize(&state, &headers)?;
+    let request: ModelAccessRequest = parse_json(&body)?;
+    let key = fetch_virtual_key(&state.pool, id).await?;
+
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("delete from virtual_key_model_access where virtual_key_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    insert_model_access(&mut tx, id, &request.model_ids).await?;
+    tx.commit().await?;
+
+    Ok(Json(VirtualKeyAccessResponse {
+        key,
+        allowed_model_ids: request.model_ids,
+    }))
+}
+
 fn authorize(state: &AdminState, headers: &HeaderMap) -> Result<(), AdminError> {
     require_token(headers, &state.token)?;
     require_rate_limit(state)
@@ -463,6 +629,13 @@ fn validate_priority(value: i32) -> Result<(), AdminError> {
     Ok(())
 }
 
+fn validate_key_kind(value: &str) -> Result<(), AdminError> {
+    match value.trim() {
+        "live" | "test" => Ok(()),
+        _ => Err(AdminError::InvalidInput),
+    }
+}
+
 fn validate_env_var(value: &str) -> Result<(), AdminError> {
     let mut chars = value.chars();
     let Some(first) = chars.next() else {
@@ -475,6 +648,93 @@ fn validate_env_var(value: &str) -> Result<(), AdminError> {
         return Err(AdminError::InvalidInput);
     }
     Ok(())
+}
+
+async fn fetch_virtual_key(pool: &PgPool, id: Uuid) -> Result<VirtualKey, AdminError> {
+    sqlx::query_as(
+        r#"
+        select id, name, key_prefix, key_kind, revoked_at, created_at, updated_at
+        from virtual_keys
+        where id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(AdminError::NotFound)
+}
+
+async fn allowed_model_ids(pool: &PgPool, id: Uuid) -> Result<Vec<Uuid>, AdminError> {
+    let rows: Vec<(Uuid,)> = sqlx::query_as(
+        r#"
+        select model_id
+        from virtual_key_model_access
+        where virtual_key_id = $1
+        order by model_id
+        "#,
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows.into_iter().map(|row| row.0).collect())
+}
+
+async fn insert_model_access(
+    tx: &mut Transaction<'_, Postgres>,
+    key_id: Uuid,
+    model_ids: &[Uuid],
+) -> Result<(), AdminError> {
+    for model_id in model_ids {
+        sqlx::query(
+            r#"
+            insert into virtual_key_model_access (virtual_key_id, model_id)
+            values ($1, $2)
+            on conflict do nothing
+            "#,
+        )
+        .bind(key_id)
+        .bind(model_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+struct GeneratedVirtualKey {
+    plaintext: String,
+    hash: String,
+    display_prefix: String,
+}
+
+fn new_virtual_key(kind: &str) -> GeneratedVirtualKey {
+    let prefix = match kind.trim() {
+        "test" => "rh_test_",
+        _ => "rh_live_",
+    };
+    let plaintext = format!(
+        "{}{}{}",
+        prefix,
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    );
+    let hash = sha256_hex(plaintext.as_bytes());
+    let display_prefix = plaintext.chars().take(prefix.len() + 8).collect();
+
+    GeneratedVirtualKey {
+        plaintext,
+        hash,
+        display_prefix,
+    }
+}
+
+fn sha256_hex(input: &[u8]) -> String {
+    let digest = Sha256::digest(input);
+    let mut output = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        output.push_str(&format!("{byte:02x}"));
+    }
+    output
 }
 
 struct AdminRateLimiter {
@@ -597,6 +857,17 @@ struct ModelDeployment {
     updated_at: OffsetDateTime,
 }
 
+#[derive(Debug, Serialize, sqlx::FromRow)]
+struct VirtualKey {
+    id: Uuid,
+    name: String,
+    key_prefix: String,
+    key_kind: String,
+    revoked_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateProviderRequest {
@@ -641,6 +912,36 @@ struct UpdateDeploymentRequest {
     provider_id: Option<Uuid>,
     upstream_model_name: Option<String>,
     priority: Option<i32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateVirtualKeyRequest {
+    name: String,
+    key_kind: String,
+    #[serde(default)]
+    model_ids: Vec<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelAccessRequest {
+    model_ids: Vec<Uuid>,
+}
+
+#[derive(Serialize)]
+struct VirtualKeySecretResponse {
+    #[serde(flatten)]
+    key: VirtualKey,
+    plaintext_key: String,
+    allowed_model_ids: Vec<Uuid>,
+}
+
+#[derive(Serialize)]
+struct VirtualKeyAccessResponse {
+    #[serde(flatten)]
+    key: VirtualKey,
+    allowed_model_ids: Vec<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -744,6 +1045,23 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/admin/api/providers")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn admin_api_authenticates_before_creating_virtual_key() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/virtual-keys")
                     .header("content-type", "application/json")
                     .body(Body::from("{}"))
                     .unwrap(),
@@ -892,6 +1210,83 @@ mod tests {
         assert_eq!(disabled["disabled"], true);
     }
 
+    #[tokio::test]
+    async fn admin_api_manages_virtual_keys() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed admin virtual key test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool);
+
+        let model = post_json(
+            app.clone(),
+            "/admin/api/models",
+            r#"{"name":"gpt-4o-mini"}"#,
+        )
+        .await;
+
+        let created = post_json(
+            app.clone(),
+            "/admin/api/virtual-keys",
+            &format!(
+                r#"{{"name":"orders-service","key_kind":"test","model_ids":["{}"]}}"#,
+                model["id"].as_str().unwrap()
+            ),
+        )
+        .await;
+        let plaintext = created["plaintext_key"].as_str().unwrap();
+        assert!(plaintext.starts_with("rh_test_"));
+        assert!(created.get("key_hash").is_none());
+        assert_eq!(created["allowed_model_ids"][0], model["id"]);
+
+        let listed = get_json(app.clone(), "/admin/api/virtual-keys").await;
+        assert_eq!(listed[0]["key_prefix"], &plaintext[..16]);
+        assert!(listed[0].get("plaintext_key").is_none());
+        assert!(listed[0].get("key_hash").is_none());
+
+        let access = post_json_ok(
+            app.clone(),
+            &format!(
+                "/admin/api/virtual-keys/{}/model-access",
+                created["id"].as_str().unwrap()
+            ),
+            r#"{"model_ids":[]}"#,
+        )
+        .await;
+        assert_eq!(access["allowed_model_ids"].as_array().unwrap().len(), 0);
+
+        let regenerated = post_json_ok(
+            app.clone(),
+            &format!(
+                "/admin/api/virtual-keys/{}/regenerate",
+                created["id"].as_str().unwrap()
+            ),
+            "",
+        )
+        .await;
+        assert_ne!(regenerated["plaintext_key"], created["plaintext_key"]);
+        assert!(
+            regenerated["plaintext_key"]
+                .as_str()
+                .unwrap()
+                .starts_with("rh_test_")
+        );
+        assert!(regenerated.get("key_hash").is_none());
+
+        let revoked = post_json_ok(
+            app,
+            &format!(
+                "/admin/api/virtual-keys/{}/revoke",
+                created["id"].as_str().unwrap()
+            ),
+            "",
+        )
+        .await;
+        assert!(revoked["revoked_at"].is_string());
+    }
+
     async fn integration_pool() -> Option<PgPool> {
         let url = std::env::var("REVUE_HUB_TEST_DATABASE_URL").ok()?;
         let pool = PgPoolOptions::new()
@@ -901,7 +1296,7 @@ mod tests {
             .ok()?;
 
         sqlx::migrate!().run(&pool).await.ok()?;
-        sqlx::query("truncate model_deployments, models, providers cascade")
+        sqlx::query("truncate virtual_key_model_access, virtual_keys, model_deployments, models, providers cascade")
             .execute(&pool)
             .await
             .ok()?;
@@ -924,6 +1319,48 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::CREATED);
+
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn post_json_ok(app: Router, uri: &str, body: &str) -> Value {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", "Bearer test-admin-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn get_json(app: Router, uri: &str) -> Value {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", "Bearer test-admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
 
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
