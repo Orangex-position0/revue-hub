@@ -6,12 +6,13 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
 };
+use futures_util::StreamExt;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -19,14 +20,45 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::config::{KeyCacheConfig, KeyCacheMode, RateLimitConfig, RateLimitMode};
+
 #[derive(Clone)]
 struct ProxyState {
     pool: PgPool,
     client: Client,
-    limiter: Arc<Mutex<KeyRateLimiter>>,
+    key_cache: KeyCacheConfig,
+    local_keys: Arc<Mutex<HashMap<String, CachedKey>>>,
+    rate_limit: RateLimitConfig,
+    local_limiter: Arc<Mutex<KeyRateLimiter>>,
+    redis: Option<redis::Client>,
 }
 
-pub fn router(pool: PgPool) -> Router {
+#[cfg(test)]
+fn router(pool: PgPool) -> Router {
+    router_with_config(
+        pool,
+        KeyCacheConfig {
+            mode: KeyCacheMode::Local,
+            local_ttl_seconds: 30,
+        },
+        RateLimitConfig {
+            mode: RateLimitMode::Local,
+        },
+        "redis://localhost:6379/0".to_owned(),
+    )
+}
+
+pub fn router_with_config(
+    pool: PgPool,
+    key_cache: KeyCacheConfig,
+    rate_limit: RateLimitConfig,
+    redis_url: String,
+) -> Router {
+    let redis = (matches!(key_cache.mode, KeyCacheMode::Redis)
+        || matches!(rate_limit.mode, RateLimitMode::Redis))
+    .then(|| redis::Client::open(redis_url.as_str()).ok())
+    .flatten();
+
     Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .with_state(ProxyState {
@@ -35,7 +67,11 @@ pub fn router(pool: PgPool) -> Router {
                 .timeout(Duration::from_secs(60))
                 .build()
                 .expect("valid reqwest client"),
-            limiter: Arc::new(Mutex::new(KeyRateLimiter::new(60))),
+            key_cache,
+            local_keys: Arc::new(Mutex::new(HashMap::new())),
+            rate_limit,
+            local_limiter: Arc::new(Mutex::new(KeyRateLimiter::new(60))),
+            redis,
         })
 }
 
@@ -45,7 +81,7 @@ async fn chat_completions(
     body: Bytes,
 ) -> Result<Response, ProxyError> {
     let started = Instant::now();
-    let key = match authenticate(&state.pool, &headers).await {
+    let key = match authenticate(&state, &headers).await {
         Ok(key) => key,
         Err(error) => {
             record_failure(
@@ -64,7 +100,7 @@ async fn chat_completions(
             return Err(error);
         }
     };
-    if let Err(error) = require_rate_limit(&state, key.id) {
+    if let Err(error) = require_rate_limit(&state, key.id).await {
         record_failure(
             LogBase::new(
                 state.pool.clone(),
@@ -122,27 +158,10 @@ async fn chat_completions(
         );
         return Err(error);
     };
-    if request
+    let streaming = request
         .get("stream")
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        let error = ProxyError::bad_request("streaming_not_supported");
-        record_failure(
-            LogBase::new(
-                state.pool.clone(),
-                Some(key.id),
-                None,
-                Some(model_name),
-                error.status,
-                started.elapsed(),
-                false,
-            ),
-            None,
-            error.code,
-        );
-        return Err(error);
-    }
+        .unwrap_or(false);
 
     let model_id = match model_id(&state.pool, &model_name).await {
         Ok(model_id) => model_id,
@@ -196,6 +215,18 @@ async fn chat_completions(
             error.code,
         );
         return Err(error);
+    }
+    if streaming {
+        return stream_chat(
+            state,
+            key.id,
+            model_id,
+            model_name,
+            deployments,
+            request,
+            started,
+        )
+        .await;
     }
 
     let mut fallback_used = false;
@@ -261,11 +292,115 @@ async fn chat_completions(
     Err(ProxyError::gateway(error.code))
 }
 
-async fn authenticate(pool: &PgPool, headers: &HeaderMap) -> Result<VirtualKey, ProxyError> {
+async fn stream_chat(
+    state: ProxyState,
+    key_id: Uuid,
+    model_id: Uuid,
+    model_name: String,
+    deployments: Vec<RouteDeployment>,
+    mut request: Value,
+    started: Instant,
+) -> Result<Response, ProxyError> {
+    let mut fallback_used = false;
+    let mut last_error = None;
+    for (index, deployment) in deployments.iter().enumerate() {
+        request["model"] = Value::String(deployment.upstream_model_name.clone());
+        match forward_stream(&state.client, deployment, &request).await {
+            Ok(ProviderStreamResult::Success { status, response }) => {
+                let mut stream = response.bytes_stream();
+                let record = StreamLogRecord {
+                    pool: state.pool.clone(),
+                    started,
+                    base: LogBase::new(
+                        state.pool.clone(),
+                        Some(key_id),
+                        Some(model_id),
+                        Some(model_name),
+                        status,
+                        started.elapsed(),
+                        fallback_used,
+                    ),
+                    provider_id: deployment.provider_id,
+                    deployment_id: deployment.id,
+                };
+                let body = Body::from_stream(async_stream::stream! {
+                    let mut interrupted = false;
+                    let mut usage = Usage::default();
+                    while let Some(chunk) = stream.next().await {
+                        match chunk {
+                            Ok(bytes) => {
+                                usage.merge_sse_bytes(&bytes);
+                                yield Ok::<Bytes, std::io::Error>(bytes);
+                            }
+                            Err(error) => {
+                                interrupted = true;
+                                tracing::warn!(%error, "streaming upstream interrupted");
+                                break;
+                            }
+                        }
+                    }
+                    record.insert(interrupted, usage).await;
+                });
+                return Ok(
+                    (status, [(header::CONTENT_TYPE, "text/event-stream")], body).into_response(),
+                );
+            }
+            Ok(ProviderStreamResult::CallerError { status, body }) => {
+                record_failure(
+                    LogBase::new(
+                        state.pool.clone(),
+                        Some(key_id),
+                        Some(model_id),
+                        Some(model_name),
+                        status,
+                        started.elapsed(),
+                        fallback_used,
+                    ),
+                    Some(deployment),
+                    "provider_error",
+                );
+                return Ok((status, Json(body)).into_response());
+            }
+            Err(error) => {
+                last_error = Some(error);
+                if index + 1 < deployments.len() {
+                    fallback_used = true;
+                }
+            }
+        }
+    }
+
+    let error = last_error.unwrap_or(ProxyError::gateway("provider_unavailable"));
+    record_failure(
+        LogBase::new(
+            state.pool.clone(),
+            Some(key_id),
+            Some(model_id),
+            Some(model_name),
+            error.log_status(),
+            started.elapsed(),
+            fallback_used,
+        ),
+        deployments.last(),
+        error.code,
+    );
+    Err(ProxyError::gateway(error.code))
+}
+
+async fn authenticate(state: &ProxyState, headers: &HeaderMap) -> Result<VirtualKey, ProxyError> {
     let Some(token) = bearer(headers) else {
         return Err(ProxyError::unauthorized("invalid_api_key"));
     };
+    let hash = sha256_hex(token.as_bytes());
 
+    match state.key_cache.mode {
+        KeyCacheMode::Off => authenticate_pg(&state.pool, &hash).await,
+        KeyCacheMode::Local => authenticate_local(state, &hash).await,
+        KeyCacheMode::Redis => authenticate_redis(state, &hash).await,
+    }
+}
+
+async fn authenticate_pg(pool: &PgPool, hash: &str) -> Result<VirtualKey, ProxyError> {
     sqlx::query_as(
         r#"
         select id
@@ -273,10 +408,52 @@ async fn authenticate(pool: &PgPool, headers: &HeaderMap) -> Result<VirtualKey, 
         where key_hash = $1 and revoked_at is null
         "#,
     )
-    .bind(sha256_hex(token.as_bytes()))
+    .bind(hash)
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| ProxyError::unauthorized("invalid_api_key"))
+}
+
+async fn authenticate_local(state: &ProxyState, hash: &str) -> Result<VirtualKey, ProxyError> {
+    if let Some(key) = state.local_keys.lock().unwrap().get(hash) {
+        if key.expires_at > Instant::now() {
+            return Ok(VirtualKey { id: key.id });
+        }
+    }
+
+    let key = authenticate_pg(&state.pool, hash).await?;
+    cache_local_key(state, hash, key.id);
+    Ok(key)
+}
+
+async fn authenticate_redis(state: &ProxyState, hash: &str) -> Result<VirtualKey, ProxyError> {
+    if let Some(key) = state.local_keys.lock().unwrap().get(hash) {
+        if key.expires_at > Instant::now() {
+            return Ok(VirtualKey { id: key.id });
+        }
+    }
+
+    if let Some(redis) = &state.redis {
+        if let Ok(Some(id)) = redis_get(redis, &format!("vk:{hash}")).await {
+            if let Ok(id) = Uuid::parse_str(&id) {
+                cache_local_key(state, hash, id);
+                return Ok(VirtualKey { id });
+            }
+        }
+    }
+
+    let key = authenticate_pg(&state.pool, hash).await?;
+    cache_local_key(state, hash, key.id);
+    if let Some(redis) = &state.redis {
+        let _ = redis_set_ex(
+            redis,
+            &format!("vk:{hash}"),
+            &key.id.to_string(),
+            state.key_cache.local_ttl_seconds,
+        )
+        .await;
+    }
+    Ok(key)
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -287,12 +464,87 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
-fn require_rate_limit(state: &ProxyState, key_id: Uuid) -> Result<(), ProxyError> {
-    if state.limiter.lock().unwrap().allow(key_id, Instant::now()) {
-        Ok(())
-    } else {
-        Err(ProxyError::rate_limited("rate_limit_exceeded"))
+async fn require_rate_limit(state: &ProxyState, key_id: Uuid) -> Result<(), ProxyError> {
+    match state.rate_limit.mode {
+        RateLimitMode::Local => {
+            if state
+                .local_limiter
+                .lock()
+                .unwrap()
+                .allow(key_id, Instant::now())
+            {
+                Ok(())
+            } else {
+                Err(ProxyError::rate_limited("rate_limit_exceeded"))
+            }
+        }
+        RateLimitMode::Redis => {
+            if let Some(redis) = &state.redis {
+                let minute = time::OffsetDateTime::now_utc().unix_timestamp() / 60;
+                let count = redis_incr_minute(redis, &format!("rl:{key_id}:{minute}")).await?;
+                if count <= 60 {
+                    Ok(())
+                } else {
+                    Err(ProxyError::rate_limited("rate_limit_exceeded"))
+                }
+            } else {
+                Err(ProxyError::gateway("redis_unavailable"))
+            }
+        }
     }
+}
+
+fn cache_local_key(state: &ProxyState, hash: &str, id: Uuid) {
+    state.local_keys.lock().unwrap().insert(
+        hash.to_owned(),
+        CachedKey {
+            id,
+            expires_at: Instant::now() + Duration::from_secs(state.key_cache.local_ttl_seconds),
+        },
+    );
+}
+
+async fn redis_get(client: &redis::Client, key: &str) -> Result<Option<String>, redis::RedisError> {
+    let mut connection = client.get_multiplexed_async_connection().await?;
+    redis::cmd("GET")
+        .arg(key)
+        .query_async::<Option<String>>(&mut connection)
+        .await
+}
+
+async fn redis_set_ex(
+    client: &redis::Client,
+    key: &str,
+    value: &str,
+    ttl_seconds: u64,
+) -> Result<(), redis::RedisError> {
+    let mut connection = client.get_multiplexed_async_connection().await?;
+    redis::cmd("SETEX")
+        .arg(key)
+        .arg(ttl_seconds)
+        .arg(value)
+        .query_async::<()>(&mut connection)
+        .await
+}
+
+async fn redis_incr_minute(client: &redis::Client, key: &str) -> Result<i64, ProxyError> {
+    let mut connection = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|_| ProxyError::gateway("redis_unavailable"))?;
+    let count = redis::cmd("INCR")
+        .arg(key)
+        .query_async::<i64>(&mut connection)
+        .await
+        .map_err(|_| ProxyError::gateway("redis_unavailable"))?;
+    if count == 1 {
+        let _ = redis::cmd("EXPIRE")
+            .arg(key)
+            .arg(60)
+            .query_async::<i64>(&mut connection)
+            .await;
+    }
+    Ok(count)
 }
 
 async fn model_id(pool: &PgPool, model_name: &str) -> Result<Uuid, ProxyError> {
@@ -375,6 +627,38 @@ async fn forward(
     }
 }
 
+async fn forward_stream(
+    client: &Client,
+    deployment: &RouteDeployment,
+    body: &Value,
+) -> Result<ProviderStreamResult, ProxyError> {
+    let api_key = std::env::var(&deployment.api_key_env_var)
+        .map_err(|_| ProxyError::gateway("provider_api_key_missing"))?;
+    let response = client
+        .post(format!(
+            "{}/chat/completions",
+            deployment.base_url.trim_end_matches('/')
+        ))
+        .bearer_auth(api_key)
+        .json(body)
+        .send()
+        .await
+        .map_err(|_| ProxyError::gateway("provider_unreachable"))?;
+    let status = response.status();
+
+    if status.is_success() {
+        Ok(ProviderStreamResult::Success { status, response })
+    } else if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        Err(ProxyError::upstream_failure(status, "provider_unavailable"))
+    } else {
+        let body = response
+            .json::<Value>()
+            .await
+            .unwrap_or_else(|_| json!({ "error": { "message": "invalid provider response" } }));
+        Ok(ProviderStreamResult::CallerError { status, body })
+    }
+}
+
 fn record_later(record: LogRecord) {
     tokio::spawn(async move {
         if let Err(error) = record.insert().await {
@@ -399,6 +683,11 @@ fn sha256_hex(input: &[u8]) -> String {
 struct KeyRateLimiter {
     max_per_minute: usize,
     hits: HashMap<Uuid, VecDeque<Instant>>,
+}
+
+struct CachedKey {
+    id: Uuid,
+    expires_at: Instant,
 }
 
 impl KeyRateLimiter {
@@ -438,6 +727,40 @@ struct LogRecord {
     error_code: Option<&'static str>,
     error_message: Option<&'static str>,
     usage: Usage,
+}
+
+struct StreamLogRecord {
+    pool: PgPool,
+    started: Instant,
+    base: LogBase,
+    provider_id: Uuid,
+    deployment_id: Uuid,
+}
+
+impl StreamLogRecord {
+    async fn insert(mut self, interrupted: bool, usage: Usage) {
+        let code = interrupted.then_some("stream_interrupted");
+        self.base.latency_ms = self.started.elapsed().as_millis().min(i32::MAX as u128) as i32;
+        if let Err(error) = (LogRecord {
+            pool: self.pool,
+            virtual_key_id: self.base.virtual_key_id,
+            model_id: self.base.model_id,
+            model_name: self.base.model_name,
+            provider_id: Some(self.provider_id),
+            model_deployment_id: Some(self.deployment_id),
+            status_code: self.base.status_code,
+            latency_ms: self.base.latency_ms,
+            fallback_used: self.base.fallback_used,
+            error_code: code,
+            error_message: code,
+            usage,
+        })
+        .insert()
+        .await
+        {
+            tracing::warn!(%error, "failed to record streaming request log");
+        }
+    }
 }
 
 struct LogBase {
@@ -554,6 +877,27 @@ impl Usage {
             total_tokens: token_value(usage, "total_tokens"),
         }
     }
+
+    fn merge_sse_bytes(&mut self, bytes: &Bytes) {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        for line in text.lines() {
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if data == "[DONE]" {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            let usage = Self::from_body(&value);
+            self.prompt_tokens = usage.prompt_tokens.or(self.prompt_tokens);
+            self.completion_tokens = usage.completion_tokens.or(self.completion_tokens);
+            self.total_tokens = usage.total_tokens.or(self.total_tokens);
+        }
+    }
 }
 
 fn token_value(value: &Value, name: &str) -> Option<i32> {
@@ -566,6 +910,17 @@ fn token_value(value: &Value, name: &str) -> Option<i32> {
 enum ProviderResult {
     Success { status: StatusCode, body: Value },
     CallerError { status: StatusCode, body: Value },
+}
+
+enum ProviderStreamResult {
+    Success {
+        status: StatusCode,
+        response: reqwest::Response,
+    },
+    CallerError {
+        status: StatusCode,
+        body: Value,
+    },
 }
 
 #[derive(sqlx::FromRow)]
@@ -821,6 +1176,277 @@ mod tests {
         assert!(log.2);
     }
 
+    #[tokio::test]
+    async fn proxies_streaming_chat_completion() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!("skipping postgres-backed streaming test; set REVUE_HUB_TEST_DATABASE_URL");
+            return;
+        };
+        let upstream =
+            streaming_upstream(StatusCode::OK, &["data: one\n\n", "data: [DONE]\n\n"]).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+
+        let response = router(pool.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", format!("Bearer {}", fixture.plaintext_key))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-4o-mini","messages":[],"stream":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "text/event-stream"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            "data: one\n\ndata: [DONE]\n\n"
+        );
+        assert_eq!(latest_log(&pool).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn streams_from_fallback_before_first_chunk() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed streaming fallback test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let failing = upstream(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":{"message":"no"}}"#,
+        )
+        .await;
+        let winning = streaming_upstream(StatusCode::OK, &["data: fallback\n\n"]).await;
+        let fixture = seed_route(&pool, &failing, 10).await;
+        seed_deployment(&pool, fixture.model_id, &winning, 20).await;
+
+        let response = router(pool.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", format!("Bearer {}", fixture.plaintext_key))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-4o-mini","messages":[],"stream":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(std::str::from_utf8(&body).unwrap(), "data: fallback\n\n");
+        assert!(latest_log(&pool).await.2);
+    }
+
+    #[tokio::test]
+    async fn key_cache_off_reads_postgres_each_time() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed key cache off test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = upstream(StatusCode::OK, r#"{"id":"chatcmpl-test"}"#).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        let app = router_with_config(
+            pool.clone(),
+            KeyCacheConfig {
+                mode: KeyCacheMode::Off,
+                local_ttl_seconds: 60,
+            },
+            RateLimitConfig {
+                mode: RateLimitMode::Local,
+            },
+            "redis://localhost:6379/0".to_owned(),
+        );
+
+        assert_eq!(
+            chat_once(app.clone(), &fixture.plaintext_key)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        revoke_key(&pool, fixture.key_id).await;
+        assert_eq!(
+            chat_once(app, &fixture.plaintext_key).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn key_cache_local_uses_ttl_cache() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed local key cache test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = upstream(StatusCode::OK, r#"{"id":"chatcmpl-test"}"#).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        let app = router_with_config(
+            pool.clone(),
+            KeyCacheConfig {
+                mode: KeyCacheMode::Local,
+                local_ttl_seconds: 60,
+            },
+            RateLimitConfig {
+                mode: RateLimitMode::Local,
+            },
+            "redis://localhost:6379/0".to_owned(),
+        );
+
+        assert_eq!(
+            chat_once(app.clone(), &fixture.plaintext_key)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        revoke_key(&pool, fixture.key_id).await;
+        assert_eq!(
+            chat_once(app, &fixture.plaintext_key).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn local_rate_limit_rejects_sixty_first_request() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed local rate limit test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = upstream(StatusCode::OK, r#"{"id":"chatcmpl-test"}"#).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        let app = router(pool);
+
+        for _ in 0..60 {
+            assert_eq!(
+                chat_once(app.clone(), &fixture.plaintext_key)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            chat_once(app, &fixture.plaintext_key).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
+    async fn redis_rate_limit_uses_shared_counter() {
+        let Ok(url) = std::env::var("REVUE_HUB_TEST_REDIS_URL") else {
+            eprintln!("skipping redis-backed rate limit test; set REVUE_HUB_TEST_REDIS_URL");
+            return;
+        };
+        let client = redis::Client::open(url.as_str()).unwrap();
+        let key = format!("test-rl-{}", Uuid::now_v7());
+
+        for expected in 1..=61 {
+            assert_eq!(redis_incr_minute(&client, &key).await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn redis_rate_limit_works_when_key_cache_is_off() {
+        let Ok(redis_url) = std::env::var("REVUE_HUB_TEST_REDIS_URL") else {
+            eprintln!("skipping redis-backed proxy rate limit test; set REVUE_HUB_TEST_REDIS_URL");
+            return;
+        };
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed redis rate limit test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = upstream(StatusCode::OK, r#"{"id":"chatcmpl-test"}"#).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        let app = router_with_config(
+            pool,
+            KeyCacheConfig {
+                mode: KeyCacheMode::Off,
+                local_ttl_seconds: 60,
+            },
+            RateLimitConfig {
+                mode: RateLimitMode::Redis,
+            },
+            redis_url,
+        );
+
+        for _ in 0..60 {
+            assert_eq!(
+                chat_once(app.clone(), &fixture.plaintext_key)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            chat_once(app, &fixture.plaintext_key).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
+    async fn key_cache_redis_shares_lookup_across_router_instances() {
+        let Ok(redis_url) = std::env::var("REVUE_HUB_TEST_REDIS_URL") else {
+            eprintln!("skipping redis-backed key cache test; set REVUE_HUB_TEST_REDIS_URL");
+            return;
+        };
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed redis key cache test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = upstream(StatusCode::OK, r#"{"id":"chatcmpl-test"}"#).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        let config = KeyCacheConfig {
+            mode: KeyCacheMode::Redis,
+            local_ttl_seconds: 60,
+        };
+        let rate_limit = RateLimitConfig {
+            mode: RateLimitMode::Local,
+        };
+
+        let first = router_with_config(
+            pool.clone(),
+            config.clone(),
+            rate_limit.clone(),
+            redis_url.clone(),
+        );
+        assert_eq!(
+            chat_once(first, &fixture.plaintext_key).await.status(),
+            StatusCode::OK
+        );
+        revoke_key(&pool, fixture.key_id).await;
+
+        let second = router_with_config(pool, config, rate_limit, redis_url);
+        assert_eq!(
+            chat_once(second, &fixture.plaintext_key).await.status(),
+            StatusCode::OK
+        );
+    }
+
     async fn integration_pool() -> Option<PgPool> {
         let url = std::env::var("REVUE_HUB_TEST_DATABASE_URL").ok()?;
         let pool = PgPoolOptions::new()
@@ -847,6 +1473,35 @@ mod tests {
                     status,
                     Json(serde_json::from_str::<Value>(response).unwrap()),
                 )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    async fn streaming_upstream(status: StatusCode, chunks: &[&'static str]) -> String {
+        let chunks = chunks.to_vec();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let chunks = chunks.clone();
+                async move {
+                    assert_eq!(body["model"], "upstream-gpt");
+                    let stream = async_stream::stream! {
+                        for chunk in chunks {
+                            yield Ok::<Bytes, std::io::Error>(Bytes::from_static(chunk.as_bytes()));
+                        }
+                    };
+                    (
+                        status,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(stream),
+                    )
+                }
             }),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -912,6 +1567,7 @@ mod tests {
         .unwrap();
 
         Fixture {
+            key_id,
             model_id,
             plaintext_key,
         }
@@ -943,6 +1599,28 @@ mod tests {
             .unwrap();
     }
 
+    async fn chat_once(app: Router, key: &str) -> Response {
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"model":"gpt-4o-mini","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn revoke_key(pool: &PgPool, key_id: Uuid) {
+        sqlx::query("update virtual_keys set revoked_at = now() where id = $1")
+            .bind(key_id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
     async fn latest_log(pool: &PgPool) -> (i32, Option<i32>, bool) {
         for _ in 0..20 {
             if let Some(row) = sqlx::query_as::<_, (i32, Option<i32>, bool)>(
@@ -967,6 +1645,7 @@ mod tests {
     }
 
     struct Fixture {
+        key_id: Uuid,
         model_id: Uuid,
         plaintext_key: String,
     }

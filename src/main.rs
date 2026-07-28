@@ -36,7 +36,12 @@ async fn connect_database(url: &str) -> anyhow::Result<PgPool> {
 fn app(config: config::AppConfig, pool: PgPool) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
-        .merge(proxy::router(pool.clone()))
+        .merge(proxy::router_with_config(
+            pool.clone(),
+            config.key_cache.clone(),
+            config.rate_limit.clone(),
+            config.redis.url.clone(),
+        ))
         .merge(admin::router(config.admin.token, pool))
         .layer(TraceLayer::new_for_http())
 }

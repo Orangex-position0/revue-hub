@@ -35,6 +35,9 @@ pub fn router(token: String, pool: PgPool) -> Router {
     Router::new()
         .route("/admin", get(console))
         .route("/admin/api/session", get(session))
+        .route("/admin/api/request-logs", get(list_request_logs))
+        .route("/admin/api/dashboard", get(dashboard))
+        .route("/admin/api/metrics", get(metrics))
         .route(
             "/admin/api/providers",
             get(list_providers).post(create_provider),
@@ -86,6 +89,8 @@ async fn console() -> Html<&'static str> {
     <input id="token" type="password" autocomplete="off" aria-label="Admin token">
     <button id="connect" type="button">Connect</button>
     <output id="status"></output>
+    <pre id="dashboard"></pre>
+    <pre id="logs"></pre>
   </main>
   <script>
     let adminToken = "";
@@ -95,6 +100,13 @@ async fn console() -> Html<&'static str> {
         headers: { "Authorization": `Bearer ${adminToken}` }
       });
       document.getElementById("status").textContent = response.ok ? "Connected" : "Rejected";
+      if (response.ok) {
+        const headers = { "Authorization": `Bearer ${adminToken}` };
+        const dashboard = await fetch("/admin/api/dashboard", { headers });
+        const logs = await fetch("/admin/api/request-logs", { headers });
+        document.getElementById("dashboard").textContent = JSON.stringify(await dashboard.json(), null, 2);
+        document.getElementById("logs").textContent = JSON.stringify(await logs.json(), null, 2);
+      }
     });
   </script>
 </body>
@@ -108,6 +120,85 @@ async fn session(
 ) -> Result<Json<AdminStatusResponse>, AdminError> {
     authorize(&state, &headers)?;
     Ok(Json(AdminStatusResponse { status: "ok" }))
+}
+
+async fn list_request_logs(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<RequestLog>>, AdminError> {
+    authorize(&state, &headers)?;
+
+    let rows = sqlx::query_as(
+        r#"
+        select
+            l.id, l.model_name, p.name as provider_name, l.status_code, l.latency_ms,
+            l.fallback_used, l.error_code, l.error_message,
+            l.prompt_tokens, l.completion_tokens, l.total_tokens, l.created_at
+        from request_logs l
+        left join providers p on p.id = l.provider_id
+        order by l.created_at desc
+        limit 100
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    Ok(Json(rows))
+}
+
+async fn dashboard(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<Dashboard>, AdminError> {
+    authorize(&state, &headers)?;
+    Ok(Json(fetch_dashboard(&state.pool).await?))
+}
+
+async fn metrics(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, [(&'static str, &'static str); 1], String), AdminError> {
+    authorize(&state, &headers)?;
+    let dashboard = fetch_dashboard(&state.pool).await?;
+
+    Ok((
+        StatusCode::OK,
+        [("content-type", "text/plain; version=0.0.4")],
+        format!(
+            "revue_hub_requests_total {}\nrevue_hub_latency_ms_avg {}\nrevue_hub_errors_total {}\nrevue_hub_error_rate {}\nrevue_hub_fallbacks_total {}\nrevue_hub_prompt_tokens_total {}\nrevue_hub_completion_tokens_total {}\nrevue_hub_tokens_total {}\n",
+            dashboard.request_count,
+            dashboard.avg_latency_ms,
+            dashboard.error_count,
+            dashboard.error_rate,
+            dashboard.fallback_count,
+            dashboard.prompt_tokens,
+            dashboard.completion_tokens,
+            dashboard.total_tokens
+        ),
+    ))
+}
+
+async fn fetch_dashboard(pool: &PgPool) -> Result<Dashboard, AdminError> {
+    sqlx::query_as(
+        r#"
+        select
+            count(*)::bigint as request_count,
+            coalesce(round(avg(latency_ms)), 0)::bigint as avg_latency_ms,
+            count(*) filter (where status_code >= 400 or error_code is not null)::bigint as error_count,
+            case
+                when count(*) = 0 then 0.0
+                else (count(*) filter (where status_code >= 400 or error_code is not null))::double precision / count(*)::double precision
+            end as error_rate,
+            count(*) filter (where fallback_used)::bigint as fallback_count,
+            coalesce(sum(prompt_tokens), 0)::bigint as prompt_tokens,
+            coalesce(sum(completion_tokens), 0)::bigint as completion_tokens,
+            coalesce(sum(total_tokens), 0)::bigint as total_tokens
+        from request_logs
+        "#,
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(Into::into)
 }
 
 async fn list_providers(
@@ -868,6 +959,34 @@ struct VirtualKey {
     updated_at: OffsetDateTime,
 }
 
+#[derive(Debug, Serialize, sqlx::FromRow)]
+struct RequestLog {
+    id: Uuid,
+    model_name: Option<String>,
+    provider_name: Option<String>,
+    status_code: i32,
+    latency_ms: i32,
+    fallback_used: bool,
+    error_code: Option<String>,
+    error_message: Option<String>,
+    prompt_tokens: Option<i32>,
+    completion_tokens: Option<i32>,
+    total_tokens: Option<i32>,
+    created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+struct Dashboard {
+    request_count: i64,
+    avg_latency_ms: i64,
+    error_count: i64,
+    error_rate: f64,
+    fallback_count: i64,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    total_tokens: i64,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateProviderRequest {
@@ -1287,6 +1406,64 @@ mod tests {
         assert!(revoked["revoked_at"].is_string());
     }
 
+    #[tokio::test]
+    async fn admin_api_exposes_logs_dashboard_and_metrics() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed admin metrics test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let provider_id = Uuid::now_v7();
+        let model_id = Uuid::now_v7();
+        sqlx::query("insert into providers (id, name, base_url, api_key_env_var) values ($1, 'metrics-provider', 'https://example.test/v1', 'TEST_PROVIDER_KEY')")
+            .bind(provider_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("insert into models (id, name) values ($1, 'metrics-model')")
+            .bind(model_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            insert into request_logs (
+                id, model_id, model_name, provider_id, status_code, latency_ms,
+                fallback_used, error_code, prompt_tokens, completion_tokens, total_tokens
+            )
+            values ($1, $2, 'metrics-model', $3, 502, 42, true, 'provider_unavailable', 2, 3, 5)
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(model_id)
+        .bind(provider_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let app = router("test-admin-token".to_owned(), pool);
+
+        let logs = get_json(app.clone(), "/admin/api/request-logs").await;
+        assert_eq!(logs[0]["model_name"], "metrics-model");
+        assert_eq!(logs[0]["provider_name"], "metrics-provider");
+        assert_eq!(logs[0]["fallback_used"], true);
+        assert!(logs[0].get("api_key_env_var").is_none());
+        assert!(logs[0].get("plaintext_key").is_none());
+
+        let dashboard = get_json(app.clone(), "/admin/api/dashboard").await;
+        assert_eq!(dashboard["request_count"], 1);
+        assert_eq!(dashboard["error_count"], 1);
+        assert_eq!(dashboard["error_rate"], 1.0);
+        assert_eq!(dashboard["fallback_count"], 1);
+        assert_eq!(dashboard["total_tokens"], 5);
+
+        let metrics = get_text(app, "/admin/api/metrics").await;
+        assert!(metrics.contains("revue_hub_requests_total 1"));
+        assert!(metrics.contains("revue_hub_errors_total 1"));
+        assert!(metrics.contains("revue_hub_error_rate 1"));
+        assert!(metrics.contains("revue_hub_tokens_total 5"));
+    }
+
     async fn integration_pool() -> Option<PgPool> {
         let url = std::env::var("REVUE_HUB_TEST_DATABASE_URL").ok()?;
         let pool = PgPoolOptions::new()
@@ -1296,7 +1473,7 @@ mod tests {
             .ok()?;
 
         sqlx::migrate!().run(&pool).await.ok()?;
-        sqlx::query("truncate virtual_key_model_access, virtual_keys, model_deployments, models, providers cascade")
+        sqlx::query("truncate request_logs, virtual_key_model_access, virtual_keys, model_deployments, models, providers cascade")
             .execute(&pool)
             .await
             .ok()?;
@@ -1366,5 +1543,25 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn get_text(app: Router, uri: &str) -> String {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", "Bearer test-admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
     }
 }
