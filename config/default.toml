@@ -1,0 +1,21 @@
+[server]
+addr = "127.0.0.1:3000"
+
+[database]
+url = "postgres://revue_hub:revue_hub@localhost:5432/revue_hub"
+
+[redis]
+url = "redis://localhost:6379/0"
+
+[admin]
+token = "dev-admin-token"
+
+[key_cache]
+mode = "local"
+local_ttl_seconds = 30
+
+[rate_limit]
+mode = "local"
+
+[seed]
+path = "config/seed.dev.toml"

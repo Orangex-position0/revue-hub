@@ -1,0 +1,113 @@
+# Revue Hub
+
+Revue Hub is an internal AI Gateway context for governing LLM access through shared gateway credentials, model routing, budgets, and request audit.
+
+## Language
+
+**Virtual Key**:
+The gateway credential used by an application or calling client to access LLM models. It uses an `rh_live_` or `rh_test_` prefix, is shown only once when created, and is stored as a hash plus display prefix.
+_Avoid_: API key, token, credential
+
+**Key Mode**:
+The `test` or `live` classification carried by a virtual key. It is not a full environment model.
+_Avoid_: environment, stage
+
+**Team**:
+A shared ownership group for virtual keys, budgets, permissions, and audit aggregation. A team is useful when a key represents an application or multiple people.
+_Avoid_: tenant, organization, account
+
+**User**:
+A person who owns or manages gateway access. A user can own virtual keys directly or participate in a team.
+_Avoid_: member, operator, admin
+
+**Admin Token**:
+The shared management credential used to protect MVP admin APIs and the admin console. It is not a user account and does not create per-user audit.
+_Avoid_: password, session, login
+
+**Admin Console**:
+The management surface for operating core gateway resources. In the MVP it can read and write models, model deployments, virtual keys, and request logs, but does not manage team membership or user accounts.
+_Avoid_: dashboard, back office, control panel
+
+**Seed Config**:
+A bootstrap file used to create initial development or demo gateway resources. It is not the source of truth and does not continuously reconcile database state.
+_Avoid_: runtime config, GitOps config
+
+**Source of Truth**:
+The authoritative state used by the running gateway. For MVP gateway resources, PostgreSQL is the source of truth.
+_Avoid_: config file, cache
+
+**Model**:
+The internal logical model name exposed by the gateway to callers. A model hides provider names from caller contracts and can route to one or more model deployments.
+_Avoid_: model group, public model name
+
+**Model Alias**:
+An alternate caller-facing name that maps to a gateway model. Model aliases are deferred beyond the MVP.
+_Avoid_: model, deployment alias
+
+**Model Deployment**:
+A concrete provider-side model target behind a gateway model. It includes the provider, upstream model name, and routing metadata such as weight or fallback order.
+_Avoid_: backend model, upstream model, provider model
+
+**Provider**:
+An upstream LLM service instance or OpenAI-compatible endpoint that hosts model deployments. Its kind determines adapter behavior; its name identifies the concrete upstream instance.
+_Avoid_: vendor, supplier, backend
+
+**Provider Kind**:
+The adapter category for a provider. The MVP supports only `openai-compatible`.
+_Avoid_: provider type, vendor type
+
+**Provider Health**:
+The observed availability state of a provider or model deployment. The MVP does not maintain provider health outside a single request.
+_Avoid_: circuit state, uptime
+
+**Provider Secret**:
+The upstream credential used to call a provider. In the MVP the gateway stores only the environment variable name that contains the secret, never the secret value itself.
+_Avoid_: provider key, upstream key, API secret
+
+**Fallback**:
+The ordered retry path from one model deployment to the next when a provider call fails because the upstream is unavailable, rate-limited, or overloaded. MVP fallback is priority-based and deterministic.
+_Avoid_: failover, backup route
+
+**Streaming Fallback Boundary**:
+The point after which a streaming response can no longer move to another model deployment. In the MVP fallback is allowed only before the first upstream chunk is sent to the caller.
+_Avoid_: stream retry, stream failover
+
+**Budget**:
+The declared spending allowance for a virtual key or team. In the MVP it is tracked for visibility but does not block requests.
+_Avoid_: quota, balance, credit
+
+**Spend**:
+The recorded token consumption attributed to a virtual key, team, model, and request. Spend is historical evidence, not an authorization decision or money calculation in the MVP.
+_Avoid_: billing, charge, cost
+
+**Usage**:
+The token counts reported by the upstream provider for a request. The MVP records provider-reported usage only and does not estimate missing token counts.
+_Avoid_: token estimate, metering
+
+**Rate Limit**:
+The gateway-enforced request allowance for a virtual key. In the MVP it is a hard requests-per-minute limit; token-per-minute and team-level limits are deferred.
+_Avoid_: throttle, quota
+
+**Model Access**:
+The allow-list of gateway models a virtual key may call. Model access is checked before routing and does not expose provider-specific permissions to callers.
+_Avoid_: permission, entitlement, deny-list
+
+**Request Log**:
+The metadata-only audit record for one caller request as seen by the gateway. In the MVP it records the final result, the final model deployment, and whether fallback was used, but not prompt or response content.
+_Avoid_: attempt log, trace, event
+
+**Route Attempt Log**:
+The detailed record of each provider attempt made while serving one caller request. This is deferred beyond the MVP.
+_Avoid_: request log, retry log
+
+**Chat Completion**:
+The only OpenAI-compatible inference operation supported by the MVP. It includes both streaming and non-streaming responses.
+_Avoid_: response API, embeddings, image generation
+
+**Passthrough Payload**:
+The caller's chat completion JSON body after the gateway extracts required routing fields. In the MVP all non-routing fields are forwarded unchanged to the selected provider.
+_Avoid_: normalized request, canonical schema
+
+**Upstream Model Name**:
+The provider-specific model name sent in the proxied request body. It replaces the caller-facing gateway model before forwarding.
+_Avoid_: model, alias

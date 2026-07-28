@@ -1,0 +1,282 @@
+use std::{env, fs, net::SocketAddr, path::Path};
+
+use anyhow::Context;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppConfig {
+    pub server: ServerConfig,
+    pub database: DatabaseConfig,
+    pub redis: RedisConfig,
+    pub admin: AdminConfig,
+    pub key_cache: KeyCacheConfig,
+    pub rate_limit: RateLimitConfig,
+    pub seed: SeedConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerConfig {
+    pub addr: SocketAddr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseConfig {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedisConfig {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminConfig {
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyCacheConfig {
+    pub mode: KeyCacheMode,
+    pub local_ttl_seconds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyCacheMode {
+    Off,
+    Local,
+    Redis,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitConfig {
+    pub mode: RateLimitMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RateLimitMode {
+    Local,
+    Redis,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedConfig {
+    pub path: String,
+}
+
+impl AppConfig {
+    pub fn load() -> anyhow::Result<Self> {
+        let path =
+            env::var("REVUE_HUB_CONFIG").unwrap_or_else(|_| "config/default.toml".to_owned());
+        Self::load_from_path(path, |key| env::var(key).ok())
+    }
+
+    pub fn load_from_path(
+        path: impl AsRef<Path>,
+        env_value: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read config {}", path.as_ref().display()))?;
+        Self::from_toml(&raw, env_value)
+    }
+
+    fn from_toml(raw: &str, env_value: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let file: FileConfig = toml::from_str(raw).context("failed to parse config TOML")?;
+
+        let server_addr = env_value("REVUE_HUB_ADDR")
+            .or(file.server.and_then(|server| server.addr))
+            .unwrap_or_else(|| "127.0.0.1:3000".to_owned())
+            .parse()
+            .context("invalid server address")?;
+
+        Ok(Self {
+            server: ServerConfig { addr: server_addr },
+            database: DatabaseConfig {
+                url: env_value("DATABASE_URL")
+                    .or(file.database.and_then(|database| database.url))
+                    .unwrap_or_else(|| {
+                        "postgres://revue_hub:revue_hub@localhost:5432/revue_hub".to_owned()
+                    }),
+            },
+            redis: RedisConfig {
+                url: env_value("REDIS_URL")
+                    .or(file.redis.and_then(|redis| redis.url))
+                    .unwrap_or_else(|| "redis://localhost:6379/0".to_owned()),
+            },
+            admin: AdminConfig {
+                token: env_value("REVUE_HUB_ADMIN_TOKEN")
+                    .or(file.admin.and_then(|admin| admin.token))
+                    .unwrap_or_else(|| "dev-admin-token".to_owned()),
+            },
+            key_cache: KeyCacheConfig {
+                mode: file
+                    .key_cache
+                    .as_ref()
+                    .and_then(|cache| cache.mode.as_deref())
+                    .unwrap_or("local")
+                    .parse()?,
+                local_ttl_seconds: file
+                    .key_cache
+                    .and_then(|cache| cache.local_ttl_seconds)
+                    .unwrap_or(30),
+            },
+            rate_limit: RateLimitConfig {
+                mode: file
+                    .rate_limit
+                    .and_then(|limit| limit.mode)
+                    .unwrap_or_else(|| "local".to_owned())
+                    .parse()?,
+            },
+            seed: SeedConfig {
+                path: file
+                    .seed
+                    .and_then(|seed| seed.path)
+                    .unwrap_or_else(|| "config/seed.dev.toml".to_owned()),
+            },
+        })
+    }
+}
+
+impl std::str::FromStr for KeyCacheMode {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "off" => Ok(Self::Off),
+            "local" => Ok(Self::Local),
+            "redis" => Ok(Self::Redis),
+            _ => anyhow::bail!("invalid key cache mode: {value}"),
+        }
+    }
+}
+
+impl std::str::FromStr for RateLimitMode {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "local" => Ok(Self::Local),
+            "redis" => Ok(Self::Redis),
+            _ => anyhow::bail!("invalid rate limit mode: {value}"),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FileConfig {
+    server: Option<FileServerConfig>,
+    database: Option<FileDatabaseConfig>,
+    redis: Option<FileRedisConfig>,
+    admin: Option<FileAdminConfig>,
+    key_cache: Option<FileKeyCacheConfig>,
+    rate_limit: Option<FileRateLimitConfig>,
+    seed: Option<FileSeedConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileServerConfig {
+    addr: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileDatabaseConfig {
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileRedisConfig {
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileAdminConfig {
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileKeyCacheConfig {
+    mode: Option<String>,
+    local_ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileRateLimitConfig {
+    mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileSeedConfig {
+    path: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_toml_config() {
+        let config = AppConfig::from_toml(
+            r#"
+            [server]
+            addr = "127.0.0.1:4000"
+
+            [database]
+            url = "postgres://app:secret@localhost:5432/app"
+
+            [redis]
+            url = "redis://localhost:6380/1"
+
+            [admin]
+            token = "admin-token"
+
+            [key_cache]
+            mode = "redis"
+            local_ttl_seconds = 60
+
+            [rate_limit]
+            mode = "redis"
+
+            [seed]
+            path = "config/seed.test.toml"
+            "#,
+            |_| None,
+        )
+        .unwrap();
+
+        assert_eq!(config.server.addr, "127.0.0.1:4000".parse().unwrap());
+        assert_eq!(
+            config.database.url,
+            "postgres://app:secret@localhost:5432/app"
+        );
+        assert_eq!(config.redis.url, "redis://localhost:6380/1");
+        assert_eq!(config.admin.token, "admin-token");
+        assert_eq!(config.key_cache.mode, KeyCacheMode::Redis);
+        assert_eq!(config.key_cache.local_ttl_seconds, 60);
+        assert_eq!(config.rate_limit.mode, RateLimitMode::Redis);
+        assert_eq!(config.seed.path, "config/seed.test.toml");
+    }
+
+    #[test]
+    fn environment_values_override_toml() {
+        let config = AppConfig::from_toml(
+            r#"
+            [server]
+            addr = "127.0.0.1:4000"
+
+            [database]
+            url = "postgres://toml@localhost:5432/revue_hub"
+            "#,
+            |key| match key {
+                "REVUE_HUB_ADDR" => Some("127.0.0.1:5000".to_owned()),
+                "DATABASE_URL" => Some("postgres://env@localhost:5432/revue_hub".to_owned()),
+                _ => None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(config.server.addr, "127.0.0.1:5000".parse().unwrap());
+        assert_eq!(
+            config.database.url,
+            "postgres://env@localhost:5432/revue_hub"
+        );
+    }
+}
