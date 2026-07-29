@@ -5,10 +5,7 @@ use tokio::net::TcpListener;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
-mod admin;
-mod config;
-mod proxy;
-mod seed;
+use revue_hub::{admin, config, proxy, seed};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

@@ -525,9 +525,18 @@ async fn list_virtual_keys(
 
     let rows = sqlx::query_as(
         r#"
-        select id, name, key_prefix, key_kind, revoked_at, created_at, updated_at
-        from virtual_keys
-        order by name
+        select
+            vk.id, vk.name, vk.key_prefix, vk.key_kind, vk.budget_tokens, vk.revoked_at,
+            vk.created_at, vk.updated_at,
+            coalesce(sum(l.total_tokens), 0)::bigint as used_tokens,
+            case
+                when vk.budget_tokens is null then null
+                else greatest(vk.budget_tokens::bigint - coalesce(sum(l.total_tokens), 0)::bigint, 0)
+            end as remaining_tokens
+        from virtual_keys vk
+        left join request_logs l on l.virtual_key_id = vk.id
+        group by vk.id
+        order by vk.name
         "#,
     )
     .fetch_all(&state.pool)
@@ -545,16 +554,16 @@ async fn create_virtual_key(
     let request: CreateVirtualKeyRequest = parse_json(&body)?;
     validate_name(&request.name)?;
     validate_key_kind(&request.key_kind)?;
+    validate_optional_non_negative(request.budget_tokens)?;
 
     let secret = new_virtual_key(&request.key_kind);
     let id = Uuid::now_v7();
     let mut tx = state.pool.begin().await?;
 
-    let key = sqlx::query_as(
+    sqlx::query(
         r#"
-        insert into virtual_keys (id, name, key_hash, key_prefix, key_kind)
-        values ($1, $2, $3, $4, $5)
-        returning id, name, key_prefix, key_kind, revoked_at, created_at, updated_at
+        insert into virtual_keys (id, name, key_hash, key_prefix, key_kind, budget_tokens)
+        values ($1, $2, $3, $4, $5, $6)
         "#,
     )
     .bind(id)
@@ -562,11 +571,13 @@ async fn create_virtual_key(
     .bind(&secret.hash)
     .bind(&secret.display_prefix)
     .bind(request.key_kind.trim())
-    .fetch_one(&mut *tx)
+    .bind(request.budget_tokens)
+    .execute(&mut *tx)
     .await?;
 
     insert_model_access(&mut tx, id, &request.model_ids).await?;
     tx.commit().await?;
+    let key = fetch_virtual_key(&state.pool, id).await?;
 
     Ok((
         StatusCode::CREATED,
@@ -585,12 +596,12 @@ async fn revoke_virtual_key(
 ) -> Result<Json<VirtualKey>, AdminError> {
     authorize(&state, &headers)?;
 
-    let row = sqlx::query_as(
+    sqlx::query_as::<_, (Uuid,)>(
         r#"
         update virtual_keys
         set revoked_at = coalesce(revoked_at, now()), updated_at = now()
         where id = $1
-        returning id, name, key_prefix, key_kind, revoked_at, created_at, updated_at
+        returning id
         "#,
     )
     .bind(id)
@@ -598,6 +609,7 @@ async fn revoke_virtual_key(
     .await?
     .ok_or(AdminError::NotFound)?;
 
+    let row = fetch_virtual_key(&state.pool, id).await?;
     Ok(Json(row))
 }
 
@@ -608,9 +620,9 @@ async fn regenerate_virtual_key(
 ) -> Result<Json<VirtualKeySecretResponse>, AdminError> {
     authorize(&state, &headers)?;
 
-    let current: VirtualKey = sqlx::query_as(
+    let current: (String,) = sqlx::query_as(
         r#"
-        select id, name, key_prefix, key_kind, revoked_at, created_at, updated_at
+        select key_kind
         from virtual_keys
         where id = $1
         "#,
@@ -620,20 +632,20 @@ async fn regenerate_virtual_key(
     .await?
     .ok_or(AdminError::NotFound)?;
 
-    let secret = new_virtual_key(&current.key_kind);
-    let key = sqlx::query_as(
+    let secret = new_virtual_key(&current.0);
+    sqlx::query(
         r#"
         update virtual_keys
         set key_hash = $2, key_prefix = $3, updated_at = now()
         where id = $1
-        returning id, name, key_prefix, key_kind, revoked_at, created_at, updated_at
         "#,
     )
     .bind(id)
     .bind(&secret.hash)
     .bind(&secret.display_prefix)
-    .fetch_one(&state.pool)
+    .execute(&state.pool)
     .await?;
+    let key = fetch_virtual_key(&state.pool, id).await?;
 
     Ok(Json(VirtualKeySecretResponse {
         key,
@@ -740,6 +752,14 @@ fn validate_key_kind(value: &str) -> Result<(), AdminError> {
     }
 }
 
+fn validate_optional_non_negative(value: Option<i32>) -> Result<(), AdminError> {
+    if value.is_some_and(|value| value < 0) {
+        Err(AdminError::InvalidInput)
+    } else {
+        Ok(())
+    }
+}
+
 fn validate_env_var(value: &str) -> Result<(), AdminError> {
     let mut chars = value.chars();
     let Some(first) = chars.next() else {
@@ -757,9 +777,18 @@ fn validate_env_var(value: &str) -> Result<(), AdminError> {
 async fn fetch_virtual_key(pool: &PgPool, id: Uuid) -> Result<VirtualKey, AdminError> {
     sqlx::query_as(
         r#"
-        select id, name, key_prefix, key_kind, revoked_at, created_at, updated_at
-        from virtual_keys
-        where id = $1
+        select
+            vk.id, vk.name, vk.key_prefix, vk.key_kind, vk.budget_tokens, vk.revoked_at,
+            vk.created_at, vk.updated_at,
+            coalesce(sum(l.total_tokens), 0)::bigint as used_tokens,
+            case
+                when vk.budget_tokens is null then null
+                else greatest(vk.budget_tokens::bigint - coalesce(sum(l.total_tokens), 0)::bigint, 0)
+            end as remaining_tokens
+        from virtual_keys vk
+        left join request_logs l on l.virtual_key_id = vk.id
+        where vk.id = $1
+        group by vk.id
         "#,
     )
     .bind(id)
@@ -967,9 +996,12 @@ struct VirtualKey {
     name: String,
     key_prefix: String,
     key_kind: String,
+    budget_tokens: Option<i32>,
     revoked_at: Option<OffsetDateTime>,
     created_at: OffsetDateTime,
     updated_at: OffsetDateTime,
+    used_tokens: i64,
+    remaining_tokens: Option<i64>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -1051,6 +1083,7 @@ struct UpdateDeploymentRequest {
 struct CreateVirtualKeyRequest {
     name: String,
     key_kind: String,
+    budget_tokens: Option<i32>,
     #[serde(default)]
     model_ids: Vec<Uuid>,
 }
@@ -1355,7 +1388,7 @@ mod tests {
             );
             return;
         };
-        let app = router("test-admin-token".to_owned(), pool);
+        let app = router("test-admin-token".to_owned(), pool.clone());
 
         let provider = post_json(
             app.clone(),
@@ -1416,7 +1449,7 @@ mod tests {
             );
             return;
         };
-        let app = router("test-admin-token".to_owned(), pool);
+        let app = router("test-admin-token".to_owned(), pool.clone());
 
         let model = post_json(
             app.clone(),
@@ -1429,7 +1462,7 @@ mod tests {
             app.clone(),
             "/admin/api/virtual-keys",
             &format!(
-                r#"{{"name":"orders-service","key_kind":"test","model_ids":["{}"]}}"#,
+                r#"{{"name":"orders-service","key_kind":"test","budget_tokens":100,"model_ids":["{}"]}}"#,
                 model["id"].as_str().unwrap()
             ),
         )
@@ -1437,12 +1470,31 @@ mod tests {
         let plaintext = created["plaintext_key"].as_str().unwrap();
         assert!(plaintext.starts_with("rh_test_"));
         assert!(created.get("key_hash").is_none());
+        assert_eq!(created["budget_tokens"], 100);
+        assert_eq!(created["used_tokens"], 0);
+        assert_eq!(created["remaining_tokens"], 100);
         assert_eq!(created["allowed_model_ids"][0], model["id"]);
+
+        sqlx::query(
+            r#"
+            insert into request_logs (id, virtual_key_id, model_id, model_name, status_code, latency_ms, total_tokens)
+            values ($1, $2, $3, 'gpt-4o-mini', 200, 10, 12)
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(Uuid::parse_str(created["id"].as_str().unwrap()).unwrap())
+        .bind(Uuid::parse_str(model["id"].as_str().unwrap()).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let listed = get_json(app.clone(), "/admin/api/virtual-keys").await;
         assert_eq!(listed[0]["key_prefix"], &plaintext[..16]);
         assert!(listed[0].get("plaintext_key").is_none());
         assert!(listed[0].get("key_hash").is_none());
+        assert_eq!(listed[0]["budget_tokens"], 100);
+        assert_eq!(listed[0]["used_tokens"], 12);
+        assert_eq!(listed[0]["remaining_tokens"], 88);
 
         let access = post_json_ok(
             app.clone(),

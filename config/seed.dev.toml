@@ -15,4 +15,5 @@ priority = 10
 [[virtual_keys]]
 name = "demo-app"
 key_kind = "test"
+budget_tokens = 100000
 models = ["gpt-4o-mini"]

@@ -23,9 +23,9 @@ use uuid::Uuid;
 use crate::config::{KeyCacheConfig, KeyCacheMode, RateLimitConfig, RateLimitMode};
 
 #[derive(Clone)]
-struct ProxyState {
-    pool: PgPool,
-    client: Client,
+pub(crate) struct ProxyState {
+    pub(crate) pool: PgPool,
+    pub(crate) client: Client,
     key_cache: KeyCacheConfig,
     local_keys: Arc<Mutex<HashMap<String, CachedKey>>>,
     rate_limit: RateLimitConfig,
@@ -80,219 +80,10 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    let started = Instant::now();
-    let key = match authenticate(&state, &headers).await {
-        Ok(key) => key,
-        Err(error) => {
-            record_failure(
-                LogBase::new(
-                    state.pool.clone(),
-                    None,
-                    None,
-                    None,
-                    error.status,
-                    started.elapsed(),
-                    false,
-                ),
-                None,
-                error.code,
-            );
-            return Err(error);
-        }
-    };
-    if let Err(error) = require_rate_limit(&state, key.id).await {
-        record_failure(
-            LogBase::new(
-                state.pool.clone(),
-                Some(key.id),
-                None,
-                None,
-                error.status,
-                started.elapsed(),
-                false,
-            ),
-            None,
-            error.code,
-        );
-        return Err(error);
-    }
-
-    let mut request: Value = match serde_json::from_slice(&body) {
-        Ok(request) => request,
-        Err(_) => {
-            let error = ProxyError::bad_request("invalid_json");
-            record_failure(
-                LogBase::new(
-                    state.pool.clone(),
-                    Some(key.id),
-                    None,
-                    None,
-                    error.status,
-                    started.elapsed(),
-                    false,
-                ),
-                None,
-                error.code,
-            );
-            return Err(error);
-        }
-    };
-    let Some(model_name) = request
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-    else {
-        let error = ProxyError::bad_request("missing_model");
-        record_failure(
-            LogBase::new(
-                state.pool.clone(),
-                Some(key.id),
-                None,
-                None,
-                error.status,
-                started.elapsed(),
-                false,
-            ),
-            None,
-            error.code,
-        );
-        return Err(error);
-    };
-    let streaming = request
-        .get("stream")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let model_id = match model_id(&state.pool, &model_name).await {
-        Ok(model_id) => model_id,
-        Err(error) => {
-            record_failure(
-                LogBase::new(
-                    state.pool.clone(),
-                    Some(key.id),
-                    None,
-                    Some(model_name),
-                    error.status,
-                    started.elapsed(),
-                    false,
-                ),
-                None,
-                error.code,
-            );
-            return Err(error);
-        }
-    };
-    if let Err(error) = require_model_access(&state.pool, key.id, model_id).await {
-        record_failure(
-            LogBase::new(
-                state.pool.clone(),
-                Some(key.id),
-                Some(model_id),
-                Some(model_name),
-                error.status,
-                started.elapsed(),
-                false,
-            ),
-            None,
-            error.code,
-        );
-        return Err(error);
-    }
-    let deployments = deployments(&state.pool, model_id).await?;
-    if deployments.is_empty() {
-        let error = ProxyError::not_found("model_not_found");
-        record_failure(
-            LogBase::new(
-                state.pool.clone(),
-                Some(key.id),
-                Some(model_id),
-                Some(model_name),
-                error.status,
-                started.elapsed(),
-                false,
-            ),
-            None,
-            error.code,
-        );
-        return Err(error);
-    }
-    if streaming {
-        return stream_chat(
-            state,
-            key.id,
-            model_id,
-            model_name,
-            deployments,
-            request,
-            started,
-        )
-        .await;
-    }
-
-    let mut fallback_used = false;
-    let mut last_error = None;
-    for (index, deployment) in deployments.iter().enumerate() {
-        request["model"] = Value::String(deployment.upstream_model_name.clone());
-        match forward(&state.client, deployment, &request).await {
-            Ok(ProviderResult::Success { status, body }) => {
-                record_later(LogRecord::success(
-                    LogBase::new(
-                        state.pool.clone(),
-                        Some(key.id),
-                        Some(model_id),
-                        Some(model_name),
-                        status,
-                        started.elapsed(),
-                        fallback_used,
-                    ),
-                    deployment,
-                    &body,
-                ));
-                return Ok((status, Json(body)).into_response());
-            }
-            Ok(ProviderResult::CallerError { status, body }) => {
-                record_failure(
-                    LogBase::new(
-                        state.pool.clone(),
-                        Some(key.id),
-                        Some(model_id),
-                        Some(model_name),
-                        status,
-                        started.elapsed(),
-                        fallback_used,
-                    ),
-                    Some(deployment),
-                    "provider_error",
-                );
-                return Ok((status, Json(body)).into_response());
-            }
-            Err(error) => {
-                last_error = Some(error);
-                if index + 1 < deployments.len() {
-                    fallback_used = true;
-                }
-            }
-        }
-    }
-
-    let error = last_error.unwrap_or(ProxyError::gateway("provider_unavailable"));
-    record_failure(
-        LogBase::new(
-            state.pool.clone(),
-            Some(key.id),
-            Some(model_id),
-            Some(model_name),
-            error.log_status(),
-            started.elapsed(),
-            fallback_used,
-        ),
-        deployments.last(),
-        error.code,
-    );
-    Err(ProxyError::gateway(error.code))
+    crate::usecases::chat_completion::execute(state, headers, body).await
 }
 
-async fn stream_chat(
+pub(crate) async fn stream_chat(
     state: ProxyState,
     key_id: Uuid,
     model_id: Uuid,
@@ -308,6 +99,18 @@ async fn stream_chat(
         match forward_stream(&state.client, deployment, &request).await {
             Ok(ProviderStreamResult::Success { status, response }) => {
                 let mut stream = response.bytes_stream();
+                let first_chunk = match stream.next().await {
+                    Some(Ok(bytes)) => bytes,
+                    Some(Err(error)) => {
+                        tracing::warn!(%error, "streaming upstream failed before first chunk");
+                        last_error = Some(ProxyError::gateway("provider_unreachable"));
+                        if index + 1 < deployments.len() {
+                            fallback_used = true;
+                        }
+                        continue;
+                    }
+                    None => Bytes::new(),
+                };
                 let record = StreamLogRecord {
                     pool: state.pool.clone(),
                     started,
@@ -326,6 +129,10 @@ async fn stream_chat(
                 let body = Body::from_stream(async_stream::stream! {
                     let mut interrupted = false;
                     let mut usage = Usage::default();
+                    if !first_chunk.is_empty() {
+                        usage.merge_sse_bytes(&first_chunk);
+                        yield Ok::<Bytes, std::io::Error>(first_chunk);
+                    }
                     while let Some(chunk) = stream.next().await {
                         match chunk {
                             Ok(bytes) => {
@@ -387,7 +194,10 @@ async fn stream_chat(
     Err(ProxyError::gateway(error.code))
 }
 
-async fn authenticate(state: &ProxyState, headers: &HeaderMap) -> Result<VirtualKey, ProxyError> {
+pub(crate) async fn authenticate(
+    state: &ProxyState,
+    headers: &HeaderMap,
+) -> Result<VirtualKey, ProxyError> {
     let Some(token) = bearer(headers) else {
         return Err(ProxyError::unauthorized("invalid_api_key"));
     };
@@ -464,7 +274,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
-async fn require_rate_limit(state: &ProxyState, key_id: Uuid) -> Result<(), ProxyError> {
+pub(crate) async fn require_rate_limit(state: &ProxyState, key_id: Uuid) -> Result<(), ProxyError> {
     match state.rate_limit.mode {
         RateLimitMode::Local => {
             if state
@@ -548,7 +358,7 @@ async fn redis_incr_minute(client: &redis::Client, key: &str) -> Result<i64, Pro
     .map_err(|_| ProxyError::gateway("redis_unavailable"))
 }
 
-async fn model_id(pool: &PgPool, model_name: &str) -> Result<Uuid, ProxyError> {
+pub(crate) async fn model_id(pool: &PgPool, model_name: &str) -> Result<Uuid, ProxyError> {
     let row: Option<(Uuid,)> =
         sqlx::query_as("select id from models where name = $1 and disabled = false")
             .bind(model_name)
@@ -559,7 +369,7 @@ async fn model_id(pool: &PgPool, model_name: &str) -> Result<Uuid, ProxyError> {
         .ok_or_else(|| ProxyError::not_found("model_not_found"))
 }
 
-async fn require_model_access(
+pub(crate) async fn require_model_access(
     pool: &PgPool,
     key_id: Uuid,
     model_id: Uuid,
@@ -580,7 +390,10 @@ async fn require_model_access(
         .ok_or_else(|| ProxyError::forbidden("model_access_denied"))
 }
 
-async fn deployments(pool: &PgPool, model_id: Uuid) -> Result<Vec<RouteDeployment>, ProxyError> {
+pub(crate) async fn deployments(
+    pool: &PgPool,
+    model_id: Uuid,
+) -> Result<Vec<RouteDeployment>, ProxyError> {
     sqlx::query_as(
         r#"
         select d.id, d.provider_id, d.upstream_model_name, p.base_url, p.api_key_env_var
@@ -596,7 +409,7 @@ async fn deployments(pool: &PgPool, model_id: Uuid) -> Result<Vec<RouteDeploymen
     .map_err(Into::into)
 }
 
-async fn forward(
+pub(crate) async fn forward(
     client: &Client,
     deployment: &RouteDeployment,
     body: &Value,
@@ -660,7 +473,7 @@ async fn forward_stream(
     }
 }
 
-fn record_later(record: LogRecord) {
+pub(crate) fn record_later(record: LogRecord) {
     tokio::spawn(async move {
         if let Err(error) = record.insert().await {
             tracing::warn!(%error, "failed to record request log");
@@ -668,7 +481,11 @@ fn record_later(record: LogRecord) {
     });
 }
 
-fn record_failure(base: LogBase, deployment: Option<&RouteDeployment>, code: &'static str) {
+pub(crate) fn record_failure(
+    base: LogBase,
+    deployment: Option<&RouteDeployment>,
+    code: &'static str,
+) {
     record_later(LogRecord::failure(base, deployment, code));
 }
 
@@ -715,7 +532,7 @@ impl KeyRateLimiter {
     }
 }
 
-struct LogRecord {
+pub(crate) struct LogRecord {
     pool: PgPool,
     virtual_key_id: Option<Uuid>,
     model_id: Option<Uuid>,
@@ -764,7 +581,7 @@ impl StreamLogRecord {
     }
 }
 
-struct LogBase {
+pub(crate) struct LogBase {
     pool: PgPool,
     virtual_key_id: Option<Uuid>,
     model_id: Option<Uuid>,
@@ -775,7 +592,7 @@ struct LogBase {
 }
 
 impl LogBase {
-    fn new(
+    pub(crate) fn new(
         pool: PgPool,
         virtual_key_id: Option<Uuid>,
         model_id: Option<Uuid>,
@@ -797,7 +614,7 @@ impl LogBase {
 }
 
 impl LogRecord {
-    fn success(base: LogBase, deployment: &RouteDeployment, body: &Value) -> Self {
+    pub(crate) fn success(base: LogBase, deployment: &RouteDeployment, body: &Value) -> Self {
         Self {
             pool: base.pool,
             virtual_key_id: base.virtual_key_id,
@@ -908,7 +725,7 @@ fn token_value(value: &Value, name: &str) -> Option<i32> {
         .and_then(|value| i32::try_from(value).ok())
 }
 
-enum ProviderResult {
+pub(crate) enum ProviderResult {
     Success { status: StatusCode, body: Value },
     CallerError { status: StatusCode, body: Value },
 }
@@ -925,29 +742,29 @@ enum ProviderStreamResult {
 }
 
 #[derive(sqlx::FromRow)]
-struct VirtualKey {
-    id: Uuid,
+pub(crate) struct VirtualKey {
+    pub(crate) id: Uuid,
 }
 
 #[derive(sqlx::FromRow)]
-struct RouteDeployment {
+pub(crate) struct RouteDeployment {
     id: Uuid,
     provider_id: Uuid,
-    upstream_model_name: String,
+    pub(crate) upstream_model_name: String,
     base_url: String,
     api_key_env_var: String,
 }
 
 #[derive(Debug)]
-struct ProxyError {
-    status: StatusCode,
+pub(crate) struct ProxyError {
+    pub(crate) status: StatusCode,
     upstream_status: Option<StatusCode>,
     kind: &'static str,
-    code: &'static str,
+    pub(crate) code: &'static str,
 }
 
 impl ProxyError {
-    fn bad_request(code: &'static str) -> Self {
+    pub(crate) fn bad_request(code: &'static str) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", code)
     }
 
@@ -963,11 +780,11 @@ impl ProxyError {
         Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", code)
     }
 
-    fn not_found(code: &'static str) -> Self {
+    pub(crate) fn not_found(code: &'static str) -> Self {
         Self::new(StatusCode::NOT_FOUND, "invalid_request_error", code)
     }
 
-    fn gateway(code: &'static str) -> Self {
+    pub(crate) fn gateway(code: &'static str) -> Self {
         Self::new(StatusCode::BAD_GATEWAY, "gateway_error", code)
     }
 
@@ -978,7 +795,7 @@ impl ProxyError {
         }
     }
 
-    fn log_status(&self) -> StatusCode {
+    pub(crate) fn log_status(&self) -> StatusCode {
         self.upstream_status.unwrap_or(self.status)
     }
 
@@ -1258,6 +1075,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streams_from_fallback_when_first_chunk_fails() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed streaming first chunk fallback test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let failing = streaming_error_upstream().await;
+        let winning = streaming_upstream(StatusCode::OK, &["data: fallback-after-error\n\n"]).await;
+        let fixture = seed_route(&pool, &failing, 10).await;
+        seed_deployment(&pool, fixture.model_id, &winning, 20).await;
+
+        let response = router(pool.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", format!("Bearer {}", fixture.plaintext_key))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-4o-mini","messages":[],"stream":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            "data: fallback-after-error\n\n"
+        );
+        assert!(latest_log(&pool).await.2);
+    }
+
+    #[tokio::test]
     async fn key_cache_off_reads_postgres_each_time() {
         let Some(pool) = integration_pool().await else {
             eprintln!(
@@ -1510,6 +1366,29 @@ mod tests {
                         Body::from_stream(stream),
                     )
                 }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    async fn streaming_error_upstream() -> String {
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| async move {
+                assert_eq!(body["model"], "upstream-gpt");
+                let stream = async_stream::stream! {
+                    yield Err::<Bytes, std::io::Error>(std::io::Error::other("stream failed"));
+                };
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(stream),
+                )
             }),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
