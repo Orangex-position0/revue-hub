@@ -114,8 +114,8 @@ impl AppConfig {
             },
             admin: AdminConfig {
                 token: env_value("REVUE_HUB_ADMIN_TOKEN")
-                    .or(file.admin.and_then(|admin| admin.token))
-                    .unwrap_or_else(|| "dev-admin-token".to_owned()),
+                    .filter(|token| !token.trim().is_empty())
+                    .context("REVUE_HUB_ADMIN_TOKEN is required")?,
             },
             key_cache: KeyCacheConfig {
                 mode: file
@@ -177,7 +177,6 @@ struct FileConfig {
     server: Option<FileServerConfig>,
     database: Option<FileDatabaseConfig>,
     redis: Option<FileRedisConfig>,
-    admin: Option<FileAdminConfig>,
     key_cache: Option<FileKeyCacheConfig>,
     rate_limit: Option<FileRateLimitConfig>,
     seed: Option<FileSeedConfig>,
@@ -199,12 +198,6 @@ struct FileDatabaseConfig {
 #[derive(Debug, Deserialize)]
 struct FileRedisConfig {
     url: Option<String>,
-}
-
-/// Raw TOML admin section.
-#[derive(Debug, Deserialize)]
-struct FileAdminConfig {
-    token: Option<String>,
 }
 
 /// Raw TOML Virtual Key cache section.
@@ -256,7 +249,7 @@ mod tests {
             [seed]
             path = "config/seed.test.toml"
             "#,
-            |_| None,
+            |key| (key == "REVUE_HUB_ADMIN_TOKEN").then(|| "admin-token".to_owned()),
         )
         .unwrap();
 
@@ -286,6 +279,7 @@ mod tests {
             |key| match key {
                 "REVUE_HUB_ADDR" => Some("127.0.0.1:5000".to_owned()),
                 "DATABASE_URL" => Some("postgres://env@localhost:5432/revue_hub".to_owned()),
+                "REVUE_HUB_ADMIN_TOKEN" => Some("env-admin-token".to_owned()),
                 _ => None,
             },
         )
@@ -296,5 +290,15 @@ mod tests {
             config.database.url,
             "postgres://env@localhost:5432/revue_hub"
         );
+        assert_eq!(config.admin.token, "env-admin-token");
+    }
+
+    #[test]
+    fn admin_token_must_come_from_environment() {
+        let error = AppConfig::from_toml("[admin]\ntoken = \"dev-admin-token\"\n", |_| None)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("REVUE_HUB_ADMIN_TOKEN is required"));
     }
 }

@@ -1,0 +1,18 @@
+[[providers]]
+name = "demo-openai"
+base_url = "https://api.openai.com/v1"
+api_key_env_var = "OPENAI_API_KEY"
+
+[[models]]
+name = "gpt-4o-mini"
+
+[[deployments]]
+model = "gpt-4o-mini"
+provider = "demo-openai"
+upstream_model_name = "gpt-4o-mini"
+priority = 10
+
+[[virtual_keys]]
+name = "demo-app"
+key_kind = "test"
+models = ["gpt-4o-mini"]

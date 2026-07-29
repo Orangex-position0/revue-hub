@@ -78,8 +78,12 @@ pub fn router(token: String, pool: PgPool) -> Router {
         .with_state(state)
 }
 
-async fn console() -> Html<&'static str> {
-    Html(
+async fn console(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Html<&'static str>, AdminError> {
+    authorize(&state, &headers)?;
+    Ok(Html(
         r#"<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Revue Hub Admin</title></head>
@@ -111,7 +115,7 @@ async fn console() -> Html<&'static str> {
   </script>
 </body>
 </html>"#,
-    )
+    ))
 }
 
 async fn session(
@@ -228,7 +232,7 @@ async fn create_provider(
     authorize(&state, &headers)?;
     let request: CreateProviderRequest = parse_json(&body)?;
     validate_name(&request.name)?;
-    validate_non_empty(&request.base_url)?;
+    validate_base_url(&request.base_url)?;
     validate_env_var(&request.api_key_env_var)?;
 
     let row = sqlx::query_as(
@@ -260,7 +264,7 @@ async fn update_provider(
         validate_name(name)?;
     }
     if let Some(base_url) = &request.base_url {
-        validate_non_empty(base_url)?;
+        validate_base_url(base_url)?;
     }
     if let Some(api_key_env_var) = &request.api_key_env_var {
         validate_env_var(api_key_env_var)?;
@@ -663,8 +667,8 @@ async fn configure_virtual_key_model_access(
 }
 
 fn authorize(state: &AdminState, headers: &HeaderMap) -> Result<(), AdminError> {
-    require_token(headers, &state.token)?;
-    require_rate_limit(state)
+    require_rate_limit(state)?;
+    require_token(headers, &state.token)
 }
 
 fn require_token(headers: &HeaderMap, expected: &str) -> Result<(), AdminError> {
@@ -711,6 +715,15 @@ fn validate_non_empty(value: &str) -> Result<(), AdminError> {
         return Err(AdminError::InvalidInput);
     }
     Ok(())
+}
+
+fn validate_base_url(value: &str) -> Result<(), AdminError> {
+    validate_non_empty(value)?;
+    let url = reqwest::Url::parse(value.trim()).map_err(|_| AdminError::InvalidInput)?;
+    match url.scheme() {
+        "http" | "https" => Ok(()),
+        _ => Err(AdminError::InvalidInput),
+    }
 }
 
 fn validate_priority(value: i32) -> Result<(), AdminError> {
@@ -1246,11 +1259,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admin_console_does_not_persist_token_in_browser_storage() {
+    async fn admin_api_rate_limits_invalid_tokens() {
+        let app = test_router();
+
+        for _ in 0..60 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/admin/api/session")
+                        .header("authorization", "Bearer wrong-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/session")
+                    .header("authorization", "Bearer wrong-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn admin_console_requires_token_and_does_not_persist_token() {
+        let unauthorized = test_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
         let response = test_router()
             .oneshot(
                 Request::builder()
                     .uri("/admin")
+                    .header("authorization", "Bearer test-admin-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1266,6 +1325,26 @@ mod tests {
 
         assert!(!html.contains("localStorage"));
         assert!(!html.contains("sessionStorage"));
+    }
+
+    #[tokio::test]
+    async fn admin_api_rejects_non_http_provider_urls() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/providers")
+                    .header("authorization", "Bearer test-admin-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"name":"bad-provider","base_url":"file:///tmp/key","api_key_env_var":"OPENAI_API_KEY"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

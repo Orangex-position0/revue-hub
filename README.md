@@ -65,6 +65,7 @@ docker compose up -d
 Run the gateway:
 
 ```powershell
+$env:REVUE_HUB_ADMIN_TOKEN="change-me-local-admin-token"
 cargo run
 ```
 

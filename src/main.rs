@@ -8,6 +8,7 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 mod admin;
 mod config;
 mod proxy;
+mod seed;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -16,6 +17,7 @@ async fn main() -> anyhow::Result<()> {
     let config = config::AppConfig::load()?;
     let addr = config.server.addr;
     let pool = connect_database(&config.database.url).await?;
+    seed::bootstrap(&pool, &config.seed).await?;
     let listener = TcpListener::bind(addr).await?;
 
     tracing::info!(%addr, "starting revue hub");

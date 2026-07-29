@@ -532,19 +532,20 @@ async fn redis_incr_minute(client: &redis::Client, key: &str) -> Result<i64, Pro
         .get_multiplexed_async_connection()
         .await
         .map_err(|_| ProxyError::gateway("redis_unavailable"))?;
-    let count = redis::cmd("INCR")
-        .arg(key)
-        .query_async::<i64>(&mut connection)
-        .await
-        .map_err(|_| ProxyError::gateway("redis_unavailable"))?;
-    if count == 1 {
-        let _ = redis::cmd("EXPIRE")
-            .arg(key)
-            .arg(60)
-            .query_async::<i64>(&mut connection)
-            .await;
-    }
-    Ok(count)
+    redis::Script::new(
+        r#"
+        local count = redis.call("INCR", KEYS[1])
+        if count == 1 then
+          redis.call("EXPIRE", KEYS[1], ARGV[1])
+        end
+        return count
+        "#,
+    )
+    .key(key)
+    .arg(60)
+    .invoke_async::<i64>(&mut connection)
+    .await
+    .map_err(|_| ProxyError::gateway("redis_unavailable"))
 }
 
 async fn model_id(pool: &PgPool, model_name: &str) -> Result<Uuid, ProxyError> {
@@ -1364,6 +1365,13 @@ mod tests {
         for expected in 1..=61 {
             assert_eq!(redis_incr_minute(&client, &key).await.unwrap(), expected);
         }
+        let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+        let ttl = redis::cmd("TTL")
+            .arg(&key)
+            .query_async::<i64>(&mut connection)
+            .await
+            .unwrap();
+        assert!(ttl > 0);
     }
 
     #[tokio::test]
