@@ -1,0 +1,13 @@
+[[providers]]
+name = "mock-openai"
+base_url = "http://127.0.0.1:4010/v1"
+api_key_env_var = "MOCK_OPENAI_API_KEY"
+
+[[models]]
+name = "gpt-4o-mini"
+
+[[deployments]]
+model = "gpt-4o-mini"
+provider = "mock-openai"
+upstream_model_name = "gpt-4o-mini"
+priority = 1

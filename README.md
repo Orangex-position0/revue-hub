@@ -71,6 +71,41 @@ cargo run
 
 The default configuration lives in [config/default.toml](config/default.toml). Environment values from [.env.example](.env.example) can override the TOML defaults.
 
+### Mock OpenAI E2E
+
+Use the mock provider when you want to test the gateway without a real OpenAI API key.
+
+Start PostgreSQL and Redis:
+
+```powershell
+docker compose up -d
+```
+
+Start the mock OpenAI-compatible provider:
+
+```powershell
+.\scripts\mock-openai.ps1
+```
+
+Start Revue Hub in another PowerShell:
+
+```powershell
+$env:REVUE_HUB_CONFIG="config/mock.toml"
+$env:REVUE_HUB_ADMIN_TOKEN="change-me-local-admin-token"
+$env:MOCK_OPENAI_API_KEY="mock-key"
+$env:NO_PROXY="127.0.0.1,localhost"
+cargo run
+```
+
+Open `http://127.0.0.1:3000/admin`, enter the Admin Token, create a Virtual Key for `gpt-4o-mini`, and call the gateway with the returned plaintext key:
+
+```powershell
+curl.exe http://127.0.0.1:3000/v1/chat/completions `
+  -H "Authorization: Bearer rh_test_xxxxx" `
+  -H "Content-Type: application/json" `
+  -d '{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello in one short sentence.\"}]}'
+```
+
 ## Architecture Decisions
 
 - [ADR-001: Position Revue Hub v0.1.0 As An Internal Team AI Gateway](docs/adr/ADR-001-position-internal-team-ai-gateway.md)
