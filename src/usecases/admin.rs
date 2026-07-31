@@ -1,0 +1,335 @@
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::admin::{
+    AdminError, CreateDeploymentRequest, CreateModelRequest, CreateProviderRequest,
+    CreateVirtualKeyRequest, Model, ModelAccessRequest, ModelDeployment, Provider,
+    UpdateDeploymentRequest, UpdateModelRequest, UpdateProviderRequest, VirtualKey,
+    VirtualKeyAccessResponse, VirtualKeySecretResponse, allowed_model_ids, fetch_virtual_key,
+    insert_model_access, new_virtual_key, validate_base_url, validate_env_var, validate_key_kind,
+    validate_name, validate_non_empty, validate_optional_non_negative, validate_positive,
+    validate_priority,
+};
+
+pub(crate) async fn create_provider(
+    pool: &PgPool,
+    request: CreateProviderRequest,
+) -> Result<Provider, AdminError> {
+    validate_name(&request.name)?;
+    validate_base_url(&request.base_url)?;
+    validate_env_var(&request.api_key_env_var)?;
+
+    sqlx::query_as(
+        r#"
+        insert into providers (id, name, base_url, api_key_env_var)
+        values ($1, $2, $3, $4)
+        returning id, name, base_url, api_key_env_var, disabled, created_at, updated_at
+        "#,
+    )
+    .bind(Uuid::now_v7())
+    .bind(request.name.trim())
+    .bind(request.base_url.trim())
+    .bind(request.api_key_env_var.trim())
+    .fetch_one(pool)
+    .await
+    .map_err(Into::into)
+}
+
+pub(crate) async fn update_provider(
+    pool: &PgPool,
+    id: Uuid,
+    request: UpdateProviderRequest,
+) -> Result<Provider, AdminError> {
+    if let Some(name) = &request.name {
+        validate_name(name)?;
+    }
+    if let Some(base_url) = &request.base_url {
+        validate_base_url(base_url)?;
+    }
+    if let Some(api_key_env_var) = &request.api_key_env_var {
+        validate_env_var(api_key_env_var)?;
+    }
+
+    sqlx::query_as(
+        r#"
+        update providers
+        set name = coalesce($2, name),
+            base_url = coalesce($3, base_url),
+            api_key_env_var = coalesce($4, api_key_env_var),
+            updated_at = now()
+        where id = $1
+        returning id, name, base_url, api_key_env_var, disabled, created_at, updated_at
+        "#,
+    )
+    .bind(id)
+    .bind(request.name.map(|value| value.trim().to_owned()))
+    .bind(request.base_url.map(|value| value.trim().to_owned()))
+    .bind(request.api_key_env_var.map(|value| value.trim().to_owned()))
+    .fetch_optional(pool)
+    .await?
+    .ok_or(AdminError::NotFound)
+}
+
+pub(crate) async fn disable_provider(pool: &PgPool, id: Uuid) -> Result<Provider, AdminError> {
+    sqlx::query_as(
+        r#"
+        update providers
+        set disabled = true, updated_at = now()
+        where id = $1
+        returning id, name, base_url, api_key_env_var, disabled, created_at, updated_at
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(AdminError::NotFound)
+}
+
+pub(crate) async fn create_model(
+    pool: &PgPool,
+    request: CreateModelRequest,
+) -> Result<Model, AdminError> {
+    validate_name(&request.name)?;
+
+    sqlx::query_as(
+        r#"
+        insert into models (id, name)
+        values ($1, $2)
+        returning id, name, disabled, created_at, updated_at
+        "#,
+    )
+    .bind(Uuid::now_v7())
+    .bind(request.name.trim())
+    .fetch_one(pool)
+    .await
+    .map_err(Into::into)
+}
+
+pub(crate) async fn update_model(
+    pool: &PgPool,
+    id: Uuid,
+    request: UpdateModelRequest,
+) -> Result<Model, AdminError> {
+    validate_name(&request.name)?;
+
+    sqlx::query_as(
+        r#"
+        update models
+        set name = $2, updated_at = now()
+        where id = $1
+        returning id, name, disabled, created_at, updated_at
+        "#,
+    )
+    .bind(id)
+    .bind(request.name.trim())
+    .fetch_optional(pool)
+    .await?
+    .ok_or(AdminError::NotFound)
+}
+
+pub(crate) async fn disable_model(pool: &PgPool, id: Uuid) -> Result<Model, AdminError> {
+    sqlx::query_as(
+        r#"
+        update models
+        set disabled = true, updated_at = now()
+        where id = $1
+        returning id, name, disabled, created_at, updated_at
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(AdminError::NotFound)
+}
+
+pub(crate) async fn create_deployment(
+    pool: &PgPool,
+    request: CreateDeploymentRequest,
+) -> Result<ModelDeployment, AdminError> {
+    validate_non_empty(&request.upstream_model_name)?;
+    validate_priority(request.priority)?;
+
+    sqlx::query_as(
+        r#"
+        insert into model_deployments (id, model_id, provider_id, upstream_model_name, priority)
+        values ($1, $2, $3, $4, $5)
+        returning id, model_id, provider_id, upstream_model_name, priority, disabled, created_at, updated_at
+        "#,
+    )
+    .bind(Uuid::now_v7())
+    .bind(request.model_id)
+    .bind(request.provider_id)
+    .bind(request.upstream_model_name.trim())
+    .bind(request.priority)
+    .fetch_one(pool)
+    .await
+    .map_err(Into::into)
+}
+
+pub(crate) async fn update_deployment(
+    pool: &PgPool,
+    id: Uuid,
+    request: UpdateDeploymentRequest,
+) -> Result<ModelDeployment, AdminError> {
+    if let Some(upstream_model_name) = &request.upstream_model_name {
+        validate_non_empty(upstream_model_name)?;
+    }
+    if let Some(priority) = request.priority {
+        validate_priority(priority)?;
+    }
+
+    sqlx::query_as(
+        r#"
+        update model_deployments
+        set model_id = coalesce($2, model_id),
+            provider_id = coalesce($3, provider_id),
+            upstream_model_name = coalesce($4, upstream_model_name),
+            priority = coalesce($5, priority),
+            updated_at = now()
+        where id = $1
+        returning id, model_id, provider_id, upstream_model_name, priority, disabled, created_at, updated_at
+        "#,
+    )
+    .bind(id)
+    .bind(request.model_id)
+    .bind(request.provider_id)
+    .bind(request.upstream_model_name.map(|value| value.trim().to_owned()))
+    .bind(request.priority)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(AdminError::NotFound)
+}
+
+pub(crate) async fn disable_deployment(
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<ModelDeployment, AdminError> {
+    sqlx::query_as(
+        r#"
+        update model_deployments
+        set disabled = true, updated_at = now()
+        where id = $1
+        returning id, model_id, provider_id, upstream_model_name, priority, disabled, created_at, updated_at
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(AdminError::NotFound)
+}
+
+pub(crate) async fn create_virtual_key(
+    pool: &PgPool,
+    request: CreateVirtualKeyRequest,
+) -> Result<VirtualKeySecretResponse, AdminError> {
+    validate_name(&request.name)?;
+    validate_key_kind(&request.key_kind)?;
+    validate_optional_non_negative(request.budget_tokens)?;
+    validate_positive(request.rpm_limit.unwrap_or(60))?;
+
+    let secret = new_virtual_key(&request.key_kind);
+    let id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+
+    sqlx::query(
+        r#"
+        insert into virtual_keys (id, name, key_hash, key_prefix, key_kind, budget_tokens, rpm_limit)
+        values ($1, $2, $3, $4, $5, $6, $7)
+        "#,
+    )
+    .bind(id)
+    .bind(request.name.trim())
+    .bind(&secret.hash)
+    .bind(&secret.display_prefix)
+    .bind(request.key_kind.trim())
+    .bind(request.budget_tokens)
+    .bind(request.rpm_limit.unwrap_or(60))
+    .execute(&mut *tx)
+    .await?;
+
+    insert_model_access(&mut tx, id, &request.model_ids).await?;
+    tx.commit().await?;
+    let key = fetch_virtual_key(pool, id).await?;
+
+    Ok(VirtualKeySecretResponse {
+        key,
+        plaintext_key: secret.plaintext,
+        allowed_model_ids: request.model_ids,
+    })
+}
+
+pub(crate) async fn revoke_virtual_key(pool: &PgPool, id: Uuid) -> Result<VirtualKey, AdminError> {
+    sqlx::query_as::<_, (Uuid,)>(
+        r#"
+        update virtual_keys
+        set revoked_at = coalesce(revoked_at, now()), updated_at = now()
+        where id = $1
+        returning id
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(AdminError::NotFound)?;
+
+    fetch_virtual_key(pool, id).await
+}
+
+pub(crate) async fn regenerate_virtual_key(
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<VirtualKeySecretResponse, AdminError> {
+    let current: (String,) = sqlx::query_as(
+        r#"
+        select key_kind
+        from virtual_keys
+        where id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(AdminError::NotFound)?;
+
+    let secret = new_virtual_key(&current.0);
+    sqlx::query(
+        r#"
+        update virtual_keys
+        set key_hash = $2, key_prefix = $3, updated_at = now()
+        where id = $1
+        "#,
+    )
+    .bind(id)
+    .bind(&secret.hash)
+    .bind(&secret.display_prefix)
+    .execute(pool)
+    .await?;
+    let key = fetch_virtual_key(pool, id).await?;
+
+    Ok(VirtualKeySecretResponse {
+        key,
+        plaintext_key: secret.plaintext,
+        allowed_model_ids: allowed_model_ids(pool, id).await?,
+    })
+}
+
+pub(crate) async fn configure_virtual_key_model_access(
+    pool: &PgPool,
+    id: Uuid,
+    request: ModelAccessRequest,
+) -> Result<VirtualKeyAccessResponse, AdminError> {
+    let key = fetch_virtual_key(pool, id).await?;
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("delete from virtual_key_model_access where virtual_key_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    insert_model_access(&mut tx, id, &request.model_ids).await?;
+    tx.commit().await?;
+
+    Ok(VirtualKeyAccessResponse {
+        key,
+        allowed_model_ids: request.model_ids,
+    })
+}

@@ -16,4 +16,5 @@ priority = 10
 name = "demo-app"
 key_kind = "test"
 budget_tokens = 100000
+rpm_limit = 60
 models = ["gpt-4o-mini"]

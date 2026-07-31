@@ -78,12 +78,8 @@ pub fn router(token: String, pool: PgPool) -> Router {
         .with_state(state)
 }
 
-async fn console(
-    State(state): State<AdminState>,
-    headers: HeaderMap,
-) -> Result<Html<&'static str>, AdminError> {
-    authorize(&state, &headers)?;
-    Ok(Html(
+async fn console() -> Html<&'static str> {
+    Html(
         r#"<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Revue Hub Admin</title></head>
@@ -93,29 +89,103 @@ async fn console(
     <input id="token" type="password" autocomplete="off" aria-label="Admin token">
     <button id="connect" type="button">Connect</button>
     <output id="status"></output>
+    <section>
+      <h2>Providers</h2>
+      <input id="provider-name" placeholder="name">
+      <input id="provider-url" placeholder="https://provider.example/v1">
+      <input id="provider-env" placeholder="PROVIDER_API_KEY">
+      <button id="create-provider" type="button">Create Provider</button>
+      <pre id="providers"></pre>
+    </section>
+    <section>
+      <h2>Models</h2>
+      <input id="model-name" placeholder="gpt-4o-mini">
+      <button id="create-model" type="button">Create Model</button>
+      <pre id="models"></pre>
+    </section>
+    <section>
+      <h2>Model Deployments</h2>
+      <input id="deployment-model" placeholder="model id">
+      <input id="deployment-provider" placeholder="provider id">
+      <input id="deployment-upstream" placeholder="upstream model">
+      <input id="deployment-priority" type="number" value="10">
+      <button id="create-deployment" type="button">Create Deployment</button>
+      <pre id="deployments"></pre>
+    </section>
+    <section>
+      <h2>Virtual Keys</h2>
+      <input id="key-name" placeholder="orders-service">
+      <select id="key-kind"><option value="test">test</option><option value="live">live</option></select>
+      <input id="key-budget" type="number" placeholder="budget tokens">
+      <input id="key-rpm" type="number" value="60">
+      <input id="key-models" placeholder="model ids, comma separated">
+      <button id="create-key" type="button">Create Key</button>
+      <pre id="keys"></pre>
+    </section>
     <pre id="dashboard"></pre>
     <pre id="logs"></pre>
   </main>
   <script>
     let adminToken = "";
+    const headers = () => ({ "Authorization": `Bearer ${adminToken}`, "Content-Type": "application/json" });
+    const get = async (url, target) => {
+      const response = await fetch(url, { headers: headers() });
+      document.getElementById(target).textContent = JSON.stringify(await response.json(), null, 2);
+    };
+    const refresh = async () => {
+      await get("/admin/api/providers", "providers");
+      await get("/admin/api/models", "models");
+      await get("/admin/api/model-deployments", "deployments");
+      await get("/admin/api/virtual-keys", "keys");
+      await get("/admin/api/dashboard", "dashboard");
+      await get("/admin/api/request-logs", "logs");
+    };
     document.getElementById("connect").addEventListener("click", async () => {
       adminToken = document.getElementById("token").value;
       const response = await fetch("/admin/api/session", {
         headers: { "Authorization": `Bearer ${adminToken}` }
       });
       document.getElementById("status").textContent = response.ok ? "Connected" : "Rejected";
-      if (response.ok) {
-        const headers = { "Authorization": `Bearer ${adminToken}` };
-        const dashboard = await fetch("/admin/api/dashboard", { headers });
-        const logs = await fetch("/admin/api/request-logs", { headers });
-        document.getElementById("dashboard").textContent = JSON.stringify(await dashboard.json(), null, 2);
-        document.getElementById("logs").textContent = JSON.stringify(await logs.json(), null, 2);
-      }
+      if (response.ok) await refresh();
+    });
+    document.getElementById("create-provider").addEventListener("click", async () => {
+      await fetch("/admin/api/providers", { method: "POST", headers: headers(), body: JSON.stringify({
+        name: document.getElementById("provider-name").value,
+        base_url: document.getElementById("provider-url").value,
+        api_key_env_var: document.getElementById("provider-env").value
+      })});
+      await refresh();
+    });
+    document.getElementById("create-model").addEventListener("click", async () => {
+      await fetch("/admin/api/models", { method: "POST", headers: headers(), body: JSON.stringify({
+        name: document.getElementById("model-name").value
+      })});
+      await refresh();
+    });
+    document.getElementById("create-deployment").addEventListener("click", async () => {
+      await fetch("/admin/api/model-deployments", { method: "POST", headers: headers(), body: JSON.stringify({
+        model_id: document.getElementById("deployment-model").value,
+        provider_id: document.getElementById("deployment-provider").value,
+        upstream_model_name: document.getElementById("deployment-upstream").value,
+        priority: Number(document.getElementById("deployment-priority").value)
+      })});
+      await refresh();
+    });
+    document.getElementById("create-key").addEventListener("click", async () => {
+      const budget = document.getElementById("key-budget").value;
+      await fetch("/admin/api/virtual-keys", { method: "POST", headers: headers(), body: JSON.stringify({
+        name: document.getElementById("key-name").value,
+        key_kind: document.getElementById("key-kind").value,
+        budget_tokens: budget ? Number(budget) : null,
+        rpm_limit: Number(document.getElementById("key-rpm").value),
+        model_ids: document.getElementById("key-models").value.split(",").map(v => v.trim()).filter(Boolean)
+      })});
+      await refresh();
     });
   </script>
 </body>
 </html>"#,
-    ))
+    )
 }
 
 async fn session(
@@ -231,24 +301,7 @@ async fn create_provider(
 ) -> Result<(StatusCode, Json<Provider>), AdminError> {
     authorize(&state, &headers)?;
     let request: CreateProviderRequest = parse_json(&body)?;
-    validate_name(&request.name)?;
-    validate_base_url(&request.base_url)?;
-    validate_env_var(&request.api_key_env_var)?;
-
-    let row = sqlx::query_as(
-        r#"
-        insert into providers (id, name, base_url, api_key_env_var)
-        values ($1, $2, $3, $4)
-        returning id, name, base_url, api_key_env_var, disabled, created_at, updated_at
-        "#,
-    )
-    .bind(Uuid::now_v7())
-    .bind(request.name.trim())
-    .bind(request.base_url.trim())
-    .bind(request.api_key_env_var.trim())
-    .fetch_one(&state.pool)
-    .await?;
-
+    let row = crate::usecases::admin::create_provider(&state.pool, request).await?;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -260,35 +313,7 @@ async fn update_provider(
 ) -> Result<Json<Provider>, AdminError> {
     authorize(&state, &headers)?;
     let request: UpdateProviderRequest = parse_json(&body)?;
-    if let Some(name) = &request.name {
-        validate_name(name)?;
-    }
-    if let Some(base_url) = &request.base_url {
-        validate_base_url(base_url)?;
-    }
-    if let Some(api_key_env_var) = &request.api_key_env_var {
-        validate_env_var(api_key_env_var)?;
-    }
-
-    let row = sqlx::query_as(
-        r#"
-        update providers
-        set name = coalesce($2, name),
-            base_url = coalesce($3, base_url),
-            api_key_env_var = coalesce($4, api_key_env_var),
-            updated_at = now()
-        where id = $1
-        returning id, name, base_url, api_key_env_var, disabled, created_at, updated_at
-        "#,
-    )
-    .bind(id)
-    .bind(request.name.map(|value| value.trim().to_owned()))
-    .bind(request.base_url.map(|value| value.trim().to_owned()))
-    .bind(request.api_key_env_var.map(|value| value.trim().to_owned()))
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or(AdminError::NotFound)?;
-
+    let row = crate::usecases::admin::update_provider(&state.pool, id, request).await?;
     Ok(Json(row))
 }
 
@@ -298,20 +323,7 @@ async fn disable_provider(
     headers: HeaderMap,
 ) -> Result<Json<Provider>, AdminError> {
     authorize(&state, &headers)?;
-
-    let row = sqlx::query_as(
-        r#"
-        update providers
-        set disabled = true, updated_at = now()
-        where id = $1
-        returning id, name, base_url, api_key_env_var, disabled, created_at, updated_at
-        "#,
-    )
-    .bind(id)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or(AdminError::NotFound)?;
-
+    let row = crate::usecases::admin::disable_provider(&state.pool, id).await?;
     Ok(Json(row))
 }
 
@@ -341,20 +353,7 @@ async fn create_model(
 ) -> Result<(StatusCode, Json<Model>), AdminError> {
     authorize(&state, &headers)?;
     let request: CreateModelRequest = parse_json(&body)?;
-    validate_name(&request.name)?;
-
-    let row = sqlx::query_as(
-        r#"
-        insert into models (id, name)
-        values ($1, $2)
-        returning id, name, disabled, created_at, updated_at
-        "#,
-    )
-    .bind(Uuid::now_v7())
-    .bind(request.name.trim())
-    .fetch_one(&state.pool)
-    .await?;
-
+    let row = crate::usecases::admin::create_model(&state.pool, request).await?;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -366,22 +365,7 @@ async fn update_model(
 ) -> Result<Json<Model>, AdminError> {
     authorize(&state, &headers)?;
     let request: UpdateModelRequest = parse_json(&body)?;
-    validate_name(&request.name)?;
-
-    let row = sqlx::query_as(
-        r#"
-        update models
-        set name = $2, updated_at = now()
-        where id = $1
-        returning id, name, disabled, created_at, updated_at
-        "#,
-    )
-    .bind(id)
-    .bind(request.name.trim())
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or(AdminError::NotFound)?;
-
+    let row = crate::usecases::admin::update_model(&state.pool, id, request).await?;
     Ok(Json(row))
 }
 
@@ -391,20 +375,7 @@ async fn disable_model(
     headers: HeaderMap,
 ) -> Result<Json<Model>, AdminError> {
     authorize(&state, &headers)?;
-
-    let row = sqlx::query_as(
-        r#"
-        update models
-        set disabled = true, updated_at = now()
-        where id = $1
-        returning id, name, disabled, created_at, updated_at
-        "#,
-    )
-    .bind(id)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or(AdminError::NotFound)?;
-
+    let row = crate::usecases::admin::disable_model(&state.pool, id).await?;
     Ok(Json(row))
 }
 
@@ -434,24 +405,7 @@ async fn create_deployment(
 ) -> Result<(StatusCode, Json<ModelDeployment>), AdminError> {
     authorize(&state, &headers)?;
     let request: CreateDeploymentRequest = parse_json(&body)?;
-    validate_non_empty(&request.upstream_model_name)?;
-    validate_priority(request.priority)?;
-
-    let row = sqlx::query_as(
-        r#"
-        insert into model_deployments (id, model_id, provider_id, upstream_model_name, priority)
-        values ($1, $2, $3, $4, $5)
-        returning id, model_id, provider_id, upstream_model_name, priority, disabled, created_at, updated_at
-        "#,
-    )
-    .bind(Uuid::now_v7())
-    .bind(request.model_id)
-    .bind(request.provider_id)
-    .bind(request.upstream_model_name.trim())
-    .bind(request.priority)
-    .fetch_one(&state.pool)
-    .await?;
-
+    let row = crate::usecases::admin::create_deployment(&state.pool, request).await?;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -463,34 +417,7 @@ async fn update_deployment(
 ) -> Result<Json<ModelDeployment>, AdminError> {
     authorize(&state, &headers)?;
     let request: UpdateDeploymentRequest = parse_json(&body)?;
-    if let Some(upstream_model_name) = &request.upstream_model_name {
-        validate_non_empty(upstream_model_name)?;
-    }
-    if let Some(priority) = request.priority {
-        validate_priority(priority)?;
-    }
-
-    let row = sqlx::query_as(
-        r#"
-        update model_deployments
-        set model_id = coalesce($2, model_id),
-            provider_id = coalesce($3, provider_id),
-            upstream_model_name = coalesce($4, upstream_model_name),
-            priority = coalesce($5, priority),
-            updated_at = now()
-        where id = $1
-        returning id, model_id, provider_id, upstream_model_name, priority, disabled, created_at, updated_at
-        "#,
-    )
-    .bind(id)
-    .bind(request.model_id)
-    .bind(request.provider_id)
-    .bind(request.upstream_model_name.map(|value| value.trim().to_owned()))
-    .bind(request.priority)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or(AdminError::NotFound)?;
-
+    let row = crate::usecases::admin::update_deployment(&state.pool, id, request).await?;
     Ok(Json(row))
 }
 
@@ -500,20 +427,7 @@ async fn disable_deployment(
     headers: HeaderMap,
 ) -> Result<Json<ModelDeployment>, AdminError> {
     authorize(&state, &headers)?;
-
-    let row = sqlx::query_as(
-        r#"
-        update model_deployments
-        set disabled = true, updated_at = now()
-        where id = $1
-        returning id, model_id, provider_id, upstream_model_name, priority, disabled, created_at, updated_at
-        "#,
-    )
-    .bind(id)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or(AdminError::NotFound)?;
-
+    let row = crate::usecases::admin::disable_deployment(&state.pool, id).await?;
     Ok(Json(row))
 }
 
@@ -526,7 +440,7 @@ async fn list_virtual_keys(
     let rows = sqlx::query_as(
         r#"
         select
-            vk.id, vk.name, vk.key_prefix, vk.key_kind, vk.budget_tokens, vk.revoked_at,
+            vk.id, vk.name, vk.key_prefix, vk.key_kind, vk.budget_tokens, vk.rpm_limit, vk.revoked_at,
             vk.created_at, vk.updated_at,
             coalesce(sum(l.total_tokens), 0)::bigint as used_tokens,
             case
@@ -552,41 +466,8 @@ async fn create_virtual_key(
 ) -> Result<(StatusCode, Json<VirtualKeySecretResponse>), AdminError> {
     authorize(&state, &headers)?;
     let request: CreateVirtualKeyRequest = parse_json(&body)?;
-    validate_name(&request.name)?;
-    validate_key_kind(&request.key_kind)?;
-    validate_optional_non_negative(request.budget_tokens)?;
-
-    let secret = new_virtual_key(&request.key_kind);
-    let id = Uuid::now_v7();
-    let mut tx = state.pool.begin().await?;
-
-    sqlx::query(
-        r#"
-        insert into virtual_keys (id, name, key_hash, key_prefix, key_kind, budget_tokens)
-        values ($1, $2, $3, $4, $5, $6)
-        "#,
-    )
-    .bind(id)
-    .bind(request.name.trim())
-    .bind(&secret.hash)
-    .bind(&secret.display_prefix)
-    .bind(request.key_kind.trim())
-    .bind(request.budget_tokens)
-    .execute(&mut *tx)
-    .await?;
-
-    insert_model_access(&mut tx, id, &request.model_ids).await?;
-    tx.commit().await?;
-    let key = fetch_virtual_key(&state.pool, id).await?;
-
-    Ok((
-        StatusCode::CREATED,
-        Json(VirtualKeySecretResponse {
-            key,
-            plaintext_key: secret.plaintext,
-            allowed_model_ids: request.model_ids,
-        }),
-    ))
+    let row = crate::usecases::admin::create_virtual_key(&state.pool, request).await?;
+    Ok((StatusCode::CREATED, Json(row)))
 }
 
 async fn revoke_virtual_key(
@@ -595,21 +476,7 @@ async fn revoke_virtual_key(
     headers: HeaderMap,
 ) -> Result<Json<VirtualKey>, AdminError> {
     authorize(&state, &headers)?;
-
-    sqlx::query_as::<_, (Uuid,)>(
-        r#"
-        update virtual_keys
-        set revoked_at = coalesce(revoked_at, now()), updated_at = now()
-        where id = $1
-        returning id
-        "#,
-    )
-    .bind(id)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or(AdminError::NotFound)?;
-
-    let row = fetch_virtual_key(&state.pool, id).await?;
+    let row = crate::usecases::admin::revoke_virtual_key(&state.pool, id).await?;
     Ok(Json(row))
 }
 
@@ -619,39 +486,8 @@ async fn regenerate_virtual_key(
     headers: HeaderMap,
 ) -> Result<Json<VirtualKeySecretResponse>, AdminError> {
     authorize(&state, &headers)?;
-
-    let current: (String,) = sqlx::query_as(
-        r#"
-        select key_kind
-        from virtual_keys
-        where id = $1
-        "#,
-    )
-    .bind(id)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or(AdminError::NotFound)?;
-
-    let secret = new_virtual_key(&current.0);
-    sqlx::query(
-        r#"
-        update virtual_keys
-        set key_hash = $2, key_prefix = $3, updated_at = now()
-        where id = $1
-        "#,
-    )
-    .bind(id)
-    .bind(&secret.hash)
-    .bind(&secret.display_prefix)
-    .execute(&state.pool)
-    .await?;
-    let key = fetch_virtual_key(&state.pool, id).await?;
-
-    Ok(Json(VirtualKeySecretResponse {
-        key,
-        plaintext_key: secret.plaintext,
-        allowed_model_ids: allowed_model_ids(&state.pool, id).await?,
-    }))
+    let row = crate::usecases::admin::regenerate_virtual_key(&state.pool, id).await?;
+    Ok(Json(row))
 }
 
 async fn configure_virtual_key_model_access(
@@ -662,20 +498,9 @@ async fn configure_virtual_key_model_access(
 ) -> Result<Json<VirtualKeyAccessResponse>, AdminError> {
     authorize(&state, &headers)?;
     let request: ModelAccessRequest = parse_json(&body)?;
-    let key = fetch_virtual_key(&state.pool, id).await?;
-
-    let mut tx = state.pool.begin().await?;
-    sqlx::query("delete from virtual_key_model_access where virtual_key_id = $1")
-        .bind(id)
-        .execute(&mut *tx)
+    let row = crate::usecases::admin::configure_virtual_key_model_access(&state.pool, id, request)
         .await?;
-    insert_model_access(&mut tx, id, &request.model_ids).await?;
-    tx.commit().await?;
-
-    Ok(Json(VirtualKeyAccessResponse {
-        key,
-        allowed_model_ids: request.model_ids,
-    }))
+    Ok(Json(row))
 }
 
 fn authorize(state: &AdminState, headers: &HeaderMap) -> Result<(), AdminError> {
@@ -714,7 +539,7 @@ where
     serde_json::from_slice(body).map_err(|_| AdminError::InvalidInput)
 }
 
-fn validate_name(value: &str) -> Result<(), AdminError> {
+pub(crate) fn validate_name(value: &str) -> Result<(), AdminError> {
     let value = value.trim();
     if value.is_empty() || value.len() > 128 {
         return Err(AdminError::InvalidInput);
@@ -722,14 +547,14 @@ fn validate_name(value: &str) -> Result<(), AdminError> {
     Ok(())
 }
 
-fn validate_non_empty(value: &str) -> Result<(), AdminError> {
+pub(crate) fn validate_non_empty(value: &str) -> Result<(), AdminError> {
     if value.trim().is_empty() || value.len() > 256 {
         return Err(AdminError::InvalidInput);
     }
     Ok(())
 }
 
-fn validate_base_url(value: &str) -> Result<(), AdminError> {
+pub(crate) fn validate_base_url(value: &str) -> Result<(), AdminError> {
     validate_non_empty(value)?;
     let url = reqwest::Url::parse(value.trim()).map_err(|_| AdminError::InvalidInput)?;
     match url.scheme() {
@@ -738,21 +563,21 @@ fn validate_base_url(value: &str) -> Result<(), AdminError> {
     }
 }
 
-fn validate_priority(value: i32) -> Result<(), AdminError> {
+pub(crate) fn validate_priority(value: i32) -> Result<(), AdminError> {
     if value < 0 {
         return Err(AdminError::InvalidInput);
     }
     Ok(())
 }
 
-fn validate_key_kind(value: &str) -> Result<(), AdminError> {
+pub(crate) fn validate_key_kind(value: &str) -> Result<(), AdminError> {
     match value.trim() {
         "live" | "test" => Ok(()),
         _ => Err(AdminError::InvalidInput),
     }
 }
 
-fn validate_optional_non_negative(value: Option<i32>) -> Result<(), AdminError> {
+pub(crate) fn validate_optional_non_negative(value: Option<i32>) -> Result<(), AdminError> {
     if value.is_some_and(|value| value < 0) {
         Err(AdminError::InvalidInput)
     } else {
@@ -760,7 +585,15 @@ fn validate_optional_non_negative(value: Option<i32>) -> Result<(), AdminError> 
     }
 }
 
-fn validate_env_var(value: &str) -> Result<(), AdminError> {
+pub(crate) fn validate_positive(value: i32) -> Result<(), AdminError> {
+    if value <= 0 {
+        Err(AdminError::InvalidInput)
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_env_var(value: &str) -> Result<(), AdminError> {
     let mut chars = value.chars();
     let Some(first) = chars.next() else {
         return Err(AdminError::InvalidInput);
@@ -774,11 +607,11 @@ fn validate_env_var(value: &str) -> Result<(), AdminError> {
     Ok(())
 }
 
-async fn fetch_virtual_key(pool: &PgPool, id: Uuid) -> Result<VirtualKey, AdminError> {
+pub(crate) async fn fetch_virtual_key(pool: &PgPool, id: Uuid) -> Result<VirtualKey, AdminError> {
     sqlx::query_as(
         r#"
         select
-            vk.id, vk.name, vk.key_prefix, vk.key_kind, vk.budget_tokens, vk.revoked_at,
+            vk.id, vk.name, vk.key_prefix, vk.key_kind, vk.budget_tokens, vk.rpm_limit, vk.revoked_at,
             vk.created_at, vk.updated_at,
             coalesce(sum(l.total_tokens), 0)::bigint as used_tokens,
             case
@@ -797,7 +630,7 @@ async fn fetch_virtual_key(pool: &PgPool, id: Uuid) -> Result<VirtualKey, AdminE
     .ok_or(AdminError::NotFound)
 }
 
-async fn allowed_model_ids(pool: &PgPool, id: Uuid) -> Result<Vec<Uuid>, AdminError> {
+pub(crate) async fn allowed_model_ids(pool: &PgPool, id: Uuid) -> Result<Vec<Uuid>, AdminError> {
     let rows: Vec<(Uuid,)> = sqlx::query_as(
         r#"
         select model_id
@@ -813,7 +646,7 @@ async fn allowed_model_ids(pool: &PgPool, id: Uuid) -> Result<Vec<Uuid>, AdminEr
     Ok(rows.into_iter().map(|row| row.0).collect())
 }
 
-async fn insert_model_access(
+pub(crate) async fn insert_model_access(
     tx: &mut Transaction<'_, Postgres>,
     key_id: Uuid,
     model_ids: &[Uuid],
@@ -834,13 +667,13 @@ async fn insert_model_access(
     Ok(())
 }
 
-struct GeneratedVirtualKey {
-    plaintext: String,
-    hash: String,
-    display_prefix: String,
+pub(crate) struct GeneratedVirtualKey {
+    pub(crate) plaintext: String,
+    pub(crate) hash: String,
+    pub(crate) display_prefix: String,
 }
 
-fn new_virtual_key(kind: &str) -> GeneratedVirtualKey {
+pub(crate) fn new_virtual_key(kind: &str) -> GeneratedVirtualKey {
     let prefix = match kind.trim() {
         "test" => "rh_test_",
         _ => "rh_live_",
@@ -914,7 +747,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 #[derive(Debug)]
-enum AdminError {
+pub(crate) enum AdminError {
     Unauthorized,
     InvalidInput,
     RateLimited,
@@ -939,6 +772,12 @@ impl IntoResponse for AdminError {
                 "rate limited",
             ),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found", "not found"),
+            Self::Database(error) if db_code_is(&error, &["23505"]) => {
+                (StatusCode::CONFLICT, "conflict", "conflict")
+            }
+            Self::Database(error) if db_code_is(&error, &["23503", "23514"]) => {
+                (StatusCode::BAD_REQUEST, "invalid_input", "invalid input")
+            }
             Self::Database(error) => {
                 tracing::error!(%error, "admin database error");
                 (
@@ -953,52 +792,69 @@ impl IntoResponse for AdminError {
     }
 }
 
+fn db_code_is(error: &sqlx::Error, codes: &[&str]) -> bool {
+    error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .is_some_and(|code| codes.contains(&code.as_ref()))
+}
+
 #[derive(Serialize)]
 struct AdminStatusResponse {
     status: &'static str,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
-struct Provider {
+pub(crate) struct Provider {
     id: Uuid,
     name: String,
     base_url: String,
     api_key_env_var: String,
     disabled: bool,
+    #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
     updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
-struct Model {
+pub(crate) struct Model {
     id: Uuid,
     name: String,
     disabled: bool,
+    #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
     updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
-struct ModelDeployment {
+pub(crate) struct ModelDeployment {
     id: Uuid,
     model_id: Uuid,
     provider_id: Uuid,
     upstream_model_name: String,
     priority: i32,
     disabled: bool,
+    #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
     updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
-struct VirtualKey {
+pub(crate) struct VirtualKey {
     id: Uuid,
     name: String,
     key_prefix: String,
     key_kind: String,
     budget_tokens: Option<i32>,
+    rpm_limit: i32,
+    #[serde(with = "time::serde::rfc3339::option")]
     revoked_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
     updated_at: OffsetDateTime,
     used_tokens: i64,
     remaining_tokens: Option<i64>,
@@ -1017,6 +873,7 @@ struct RequestLog {
     prompt_tokens: Option<i32>,
     completion_tokens: Option<i32>,
     total_tokens: Option<i32>,
+    #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
 }
 
@@ -1034,79 +891,80 @@ struct Dashboard {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateProviderRequest {
-    name: String,
-    base_url: String,
-    api_key_env_var: String,
+pub(crate) struct CreateProviderRequest {
+    pub(crate) name: String,
+    pub(crate) base_url: String,
+    pub(crate) api_key_env_var: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UpdateProviderRequest {
-    name: Option<String>,
-    base_url: Option<String>,
-    api_key_env_var: Option<String>,
+pub(crate) struct UpdateProviderRequest {
+    pub(crate) name: Option<String>,
+    pub(crate) base_url: Option<String>,
+    pub(crate) api_key_env_var: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateModelRequest {
-    name: String,
+pub(crate) struct CreateModelRequest {
+    pub(crate) name: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UpdateModelRequest {
-    name: String,
+pub(crate) struct UpdateModelRequest {
+    pub(crate) name: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateDeploymentRequest {
-    model_id: Uuid,
-    provider_id: Uuid,
-    upstream_model_name: String,
-    priority: i32,
+pub(crate) struct CreateDeploymentRequest {
+    pub(crate) model_id: Uuid,
+    pub(crate) provider_id: Uuid,
+    pub(crate) upstream_model_name: String,
+    pub(crate) priority: i32,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UpdateDeploymentRequest {
-    model_id: Option<Uuid>,
-    provider_id: Option<Uuid>,
-    upstream_model_name: Option<String>,
-    priority: Option<i32>,
+pub(crate) struct UpdateDeploymentRequest {
+    pub(crate) model_id: Option<Uuid>,
+    pub(crate) provider_id: Option<Uuid>,
+    pub(crate) upstream_model_name: Option<String>,
+    pub(crate) priority: Option<i32>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateVirtualKeyRequest {
-    name: String,
-    key_kind: String,
-    budget_tokens: Option<i32>,
+pub(crate) struct CreateVirtualKeyRequest {
+    pub(crate) name: String,
+    pub(crate) key_kind: String,
+    pub(crate) budget_tokens: Option<i32>,
+    pub(crate) rpm_limit: Option<i32>,
     #[serde(default)]
-    model_ids: Vec<Uuid>,
+    pub(crate) model_ids: Vec<Uuid>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ModelAccessRequest {
-    model_ids: Vec<Uuid>,
+pub(crate) struct ModelAccessRequest {
+    pub(crate) model_ids: Vec<Uuid>,
 }
 
 #[derive(Serialize)]
-struct VirtualKeySecretResponse {
+pub(crate) struct VirtualKeySecretResponse {
     #[serde(flatten)]
-    key: VirtualKey,
-    plaintext_key: String,
-    allowed_model_ids: Vec<Uuid>,
+    pub(crate) key: VirtualKey,
+    pub(crate) plaintext_key: String,
+    pub(crate) allowed_model_ids: Vec<Uuid>,
 }
 
 #[derive(Serialize)]
-struct VirtualKeyAccessResponse {
+pub(crate) struct VirtualKeyAccessResponse {
     #[serde(flatten)]
-    key: VirtualKey,
-    allowed_model_ids: Vec<Uuid>,
+    pub(crate) key: VirtualKey,
+    pub(crate) allowed_model_ids: Vec<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -1326,23 +1184,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admin_console_requires_token_and_does_not_persist_token() {
-        let unauthorized = test_router()
-            .oneshot(
-                Request::builder()
-                    .uri("/admin")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
-
+    async fn admin_console_loads_without_persisting_token() {
         let response = test_router()
             .oneshot(
                 Request::builder()
                     .uri("/admin")
-                    .header("authorization", "Bearer test-admin-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1351,13 +1197,17 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(response.into_body(), 4096)
+        let body = axum::body::to_bytes(response.into_body(), 16384)
             .await
             .unwrap();
         let html = std::str::from_utf8(&body).unwrap();
 
         assert!(!html.contains("localStorage"));
         assert!(!html.contains("sessionStorage"));
+        assert!(html.contains("/admin/api/providers"));
+        assert!(html.contains("/admin/api/models"));
+        assert!(html.contains("/admin/api/model-deployments"));
+        assert!(html.contains("/admin/api/virtual-keys"));
     }
 
     #[tokio::test]
@@ -1442,6 +1292,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_api_maps_database_constraints_to_client_errors() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed admin constraint test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool);
+
+        let body = r#"{"name":"openai-test","base_url":"https://api.openai.com/v1","api_key_env_var":"OPENAI_API_KEY"}"#;
+        let _ = post_json(app.clone(), "/admin/api/providers", body).await;
+        assert_eq!(
+            post_status(app.clone(), "/admin/api/providers", body).await,
+            StatusCode::CONFLICT
+        );
+
+        assert_eq!(
+            post_status(
+                app,
+                "/admin/api/model-deployments",
+                &format!(
+                    r#"{{"model_id":"{}","provider_id":"{}","upstream_model_name":"gpt","priority":10}}"#,
+                    Uuid::now_v7(),
+                    Uuid::now_v7()
+                ),
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
     async fn admin_api_manages_virtual_keys() {
         let Some(pool) = integration_pool().await else {
             eprintln!(
@@ -1462,7 +1344,7 @@ mod tests {
             app.clone(),
             "/admin/api/virtual-keys",
             &format!(
-                r#"{{"name":"orders-service","key_kind":"test","budget_tokens":100,"model_ids":["{}"]}}"#,
+                r#"{{"name":"orders-service","key_kind":"test","budget_tokens":100,"rpm_limit":2,"model_ids":["{}"]}}"#,
                 model["id"].as_str().unwrap()
             ),
         )
@@ -1471,6 +1353,7 @@ mod tests {
         assert!(plaintext.starts_with("rh_test_"));
         assert!(created.get("key_hash").is_none());
         assert_eq!(created["budget_tokens"], 100);
+        assert_eq!(created["rpm_limit"], 2);
         assert_eq!(created["used_tokens"], 0);
         assert_eq!(created["remaining_tokens"], 100);
         assert_eq!(created["allowed_model_ids"][0], model["id"]);
@@ -1493,6 +1376,7 @@ mod tests {
         assert!(listed[0].get("plaintext_key").is_none());
         assert!(listed[0].get("key_hash").is_none());
         assert_eq!(listed[0]["budget_tokens"], 100);
+        assert_eq!(listed[0]["rpm_limit"], 2);
         assert_eq!(listed[0]["used_tokens"], 12);
         assert_eq!(listed[0]["remaining_tokens"], 88);
 
@@ -1654,6 +1538,21 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn post_status(app: Router, uri: &str, body: &str) -> StatusCode {
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("authorization", "Bearer test-admin-token")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
     }
 
     async fn get_json(app: Router, uri: &str) -> Value {

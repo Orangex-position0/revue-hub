@@ -1475,6 +1475,7 @@ dependencies = [
  "axum",
  "bytes",
  "futures-util",
+ "http",
  "redis",
  "reqwest",
  "serde",

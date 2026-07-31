@@ -1,25 +1,37 @@
-use std::time::Instant;
+use std::{pin::Pin, time::Instant};
 
-use axum::{
-    Json,
-    body::Bytes,
-    http::HeaderMap,
-    response::{IntoResponse, Response},
-};
+use bytes::Bytes;
+use futures_util::Stream;
 use serde_json::Value;
 
 use crate::proxy::{
-    LogBase, LogRecord, ProviderResult, ProxyError, ProxyState, authenticate, deployments, forward,
-    model_id, record_failure, record_later, require_model_access, require_rate_limit, stream_chat,
+    LogBase, LogRecord, ProviderResult, ProxyError, ProxyState, authenticate, deployments,
+    error_body, forward, model_id, record_failure, record_later, require_key_rate_limit,
+    require_model_access, stream_chat,
 };
+
+pub(crate) struct ChatCompletionCommand {
+    pub(crate) bearer_token: Option<String>,
+    pub(crate) body: Bytes,
+}
+
+pub(crate) enum ChatCompletionResult {
+    Json {
+        status: http::StatusCode,
+        body: Value,
+    },
+    Stream {
+        status: http::StatusCode,
+        stream: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>,
+    },
+}
 
 pub(crate) async fn execute(
     state: ProxyState,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, ProxyError> {
+    command: ChatCompletionCommand,
+) -> Result<ChatCompletionResult, ProxyError> {
     let started = Instant::now();
-    let key = match authenticate(&state, &headers).await {
+    let key = match authenticate(&state, command.bearer_token.as_deref()).await {
         Ok(key) => key,
         Err(error) => {
             record_failure(
@@ -38,7 +50,7 @@ pub(crate) async fn execute(
             return Err(error);
         }
     };
-    if let Err(error) = require_rate_limit(&state, key.id).await {
+    if let Err(error) = require_key_rate_limit(&state, key.id, key.rpm_limit).await {
         record_failure(
             LogBase::new(
                 state.pool.clone(),
@@ -55,7 +67,7 @@ pub(crate) async fn execute(
         return Err(error);
     }
 
-    let mut request: Value = match serde_json::from_slice(&body) {
+    let mut request: Value = match serde_json::from_slice(&command.body) {
         Ok(request) => request,
         Err(_) => {
             let error = ProxyError::bad_request("invalid_json");
@@ -171,7 +183,14 @@ pub(crate) async fn execute(
     let mut last_error = None;
     for (index, deployment) in deployments.iter().enumerate() {
         request["model"] = Value::String(deployment.upstream_model_name.clone());
-        match forward(&state.client, deployment, &request).await {
+        match forward(
+            &state.client,
+            state.secret_resolver.as_ref(),
+            deployment,
+            &request,
+        )
+        .await
+        {
             Ok(ProviderResult::Success { status, body }) => {
                 record_later(LogRecord::success(
                     LogBase::new(
@@ -186,9 +205,9 @@ pub(crate) async fn execute(
                     deployment,
                     &body,
                 ));
-                return Ok((status, Json(body)).into_response());
+                return Ok(ChatCompletionResult::Json { status, body });
             }
-            Ok(ProviderResult::CallerError { status, body }) => {
+            Ok(ProviderResult::CallerError { status }) => {
                 record_failure(
                     LogBase::new(
                         state.pool.clone(),
@@ -202,13 +221,31 @@ pub(crate) async fn execute(
                     Some(deployment),
                     "provider_error",
                 );
-                return Ok((status, Json(body)).into_response());
+                return Ok(ChatCompletionResult::Json {
+                    status,
+                    body: error_body("provider_error"),
+                });
             }
             Err(error) => {
-                last_error = Some(error);
-                if index + 1 < deployments.len() {
+                if error.fallbackable && index + 1 < deployments.len() {
+                    last_error = Some(error);
                     fallback_used = true;
+                    continue;
                 }
+                record_failure(
+                    LogBase::new(
+                        state.pool.clone(),
+                        Some(key.id),
+                        Some(model_id),
+                        Some(model_name),
+                        error.log_status(),
+                        started.elapsed(),
+                        fallback_used,
+                    ),
+                    Some(deployment),
+                    error.code,
+                );
+                return Err(ProxyError::gateway(error.code));
             }
         }
     }

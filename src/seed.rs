@@ -81,8 +81,8 @@ pub async fn bootstrap(pool: &PgPool, config: &SeedConfig) -> anyhow::Result<()>
         let secret = new_virtual_key(key.key_kind.trim());
         sqlx::query(
             r#"
-            insert into virtual_keys (id, name, key_hash, key_prefix, key_kind, budget_tokens)
-            values ($1, $2, $3, $4, $5, $6)
+            insert into virtual_keys (id, name, key_hash, key_prefix, key_kind, budget_tokens, rpm_limit)
+            values ($1, $2, $3, $4, $5, $6, $7)
             "#,
         )
         .bind(key_id)
@@ -91,6 +91,7 @@ pub async fn bootstrap(pool: &PgPool, config: &SeedConfig) -> anyhow::Result<()>
         .bind(&secret.display_prefix)
         .bind(key.key_kind.trim())
         .bind(key.budget_tokens)
+        .bind(key.rpm_limit.unwrap_or(60))
         .execute(&mut *tx)
         .await?;
 
@@ -215,6 +216,7 @@ struct SeedVirtualKey {
     name: String,
     key_kind: String,
     budget_tokens: Option<i32>,
+    rpm_limit: Option<i32>,
     #[serde(default)]
     models: Vec<String>,
 }

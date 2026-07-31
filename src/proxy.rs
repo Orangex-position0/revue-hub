@@ -14,7 +14,6 @@ use axum::{
 };
 use futures_util::StreamExt;
 use reqwest::Client;
-use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -22,10 +21,13 @@ use uuid::Uuid;
 
 use crate::config::{KeyCacheConfig, KeyCacheMode, RateLimitConfig, RateLimitMode};
 
+type SecretResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct ProxyState {
     pub(crate) pool: PgPool,
     pub(crate) client: Client,
+    pub(crate) secret_resolver: SecretResolver,
     key_cache: KeyCacheConfig,
     local_keys: Arc<Mutex<HashMap<String, CachedKey>>>,
     rate_limit: RateLimitConfig,
@@ -54,6 +56,22 @@ pub fn router_with_config(
     rate_limit: RateLimitConfig,
     redis_url: String,
 ) -> Router {
+    router_with_secret_resolver(
+        pool,
+        key_cache,
+        rate_limit,
+        redis_url,
+        Arc::new(|name| std::env::var(name).ok()),
+    )
+}
+
+pub fn router_with_secret_resolver(
+    pool: PgPool,
+    key_cache: KeyCacheConfig,
+    rate_limit: RateLimitConfig,
+    redis_url: String,
+    secret_resolver: SecretResolver,
+) -> Router {
     let redis = (matches!(key_cache.mode, KeyCacheMode::Redis)
         || matches!(rate_limit.mode, RateLimitMode::Redis))
     .then(|| redis::Client::open(redis_url.as_str()).ok())
@@ -67,10 +85,11 @@ pub fn router_with_config(
                 .timeout(Duration::from_secs(60))
                 .build()
                 .expect("valid reqwest client"),
+            secret_resolver,
             key_cache,
             local_keys: Arc::new(Mutex::new(HashMap::new())),
             rate_limit,
-            local_limiter: Arc::new(Mutex::new(KeyRateLimiter::new(60))),
+            local_limiter: Arc::new(Mutex::new(KeyRateLimiter::new())),
             redis,
         })
 }
@@ -80,7 +99,22 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
-    crate::usecases::chat_completion::execute(state, headers, body).await
+    let command = crate::usecases::chat_completion::ChatCompletionCommand {
+        bearer_token: bearer(&headers).map(str::to_owned),
+        body,
+    };
+
+    match crate::usecases::chat_completion::execute(state, command).await? {
+        crate::usecases::chat_completion::ChatCompletionResult::Json { status, body } => {
+            Ok((status, Json(body)).into_response())
+        }
+        crate::usecases::chat_completion::ChatCompletionResult::Stream { status, stream } => Ok((
+            status,
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(stream),
+        )
+            .into_response()),
+    }
 }
 
 pub(crate) async fn stream_chat(
@@ -91,19 +125,26 @@ pub(crate) async fn stream_chat(
     deployments: Vec<RouteDeployment>,
     mut request: Value,
     started: Instant,
-) -> Result<Response, ProxyError> {
+) -> Result<crate::usecases::chat_completion::ChatCompletionResult, ProxyError> {
     let mut fallback_used = false;
     let mut last_error = None;
     for (index, deployment) in deployments.iter().enumerate() {
         request["model"] = Value::String(deployment.upstream_model_name.clone());
-        match forward_stream(&state.client, deployment, &request).await {
+        match forward_stream(
+            &state.client,
+            state.secret_resolver.as_ref(),
+            deployment,
+            &request,
+        )
+        .await
+        {
             Ok(ProviderStreamResult::Success { status, response }) => {
                 let mut stream = response.bytes_stream();
                 let first_chunk = match stream.next().await {
                     Some(Ok(bytes)) => bytes,
                     Some(Err(error)) => {
                         tracing::warn!(%error, "streaming upstream failed before first chunk");
-                        last_error = Some(ProxyError::gateway("provider_unreachable"));
+                        last_error = Some(ProxyError::fallbackable_gateway("provider_unreachable"));
                         if index + 1 < deployments.len() {
                             fallback_used = true;
                         }
@@ -126,7 +167,7 @@ pub(crate) async fn stream_chat(
                     provider_id: deployment.provider_id,
                     deployment_id: deployment.id,
                 };
-                let body = Body::from_stream(async_stream::stream! {
+                let stream = Box::pin(async_stream::stream! {
                     let mut interrupted = false;
                     let mut usage = Usage::default();
                     if !first_chunk.is_empty() {
@@ -146,13 +187,18 @@ pub(crate) async fn stream_chat(
                             }
                         }
                     }
-                    record.insert(interrupted, usage).await;
+                    tokio::spawn(async move {
+                        record.insert(interrupted, usage).await;
+                    });
                 });
                 return Ok(
-                    (status, [(header::CONTENT_TYPE, "text/event-stream")], body).into_response(),
+                    crate::usecases::chat_completion::ChatCompletionResult::Stream {
+                        status,
+                        stream,
+                    },
                 );
             }
-            Ok(ProviderStreamResult::CallerError { status, body }) => {
+            Ok(ProviderStreamResult::CallerError { status }) => {
                 record_failure(
                     LogBase::new(
                         state.pool.clone(),
@@ -166,13 +212,33 @@ pub(crate) async fn stream_chat(
                     Some(deployment),
                     "provider_error",
                 );
-                return Ok((status, Json(body)).into_response());
+                return Ok(
+                    crate::usecases::chat_completion::ChatCompletionResult::Json {
+                        status,
+                        body: error_body("provider_error"),
+                    },
+                );
             }
             Err(error) => {
-                last_error = Some(error);
-                if index + 1 < deployments.len() {
+                if error.fallbackable && index + 1 < deployments.len() {
+                    last_error = Some(error);
                     fallback_used = true;
+                    continue;
                 }
+                record_failure(
+                    LogBase::new(
+                        state.pool.clone(),
+                        Some(key_id),
+                        Some(model_id),
+                        Some(model_name),
+                        error.log_status(),
+                        started.elapsed(),
+                        fallback_used,
+                    ),
+                    Some(deployment),
+                    error.code,
+                );
+                return Err(ProxyError::gateway(error.code));
             }
         }
     }
@@ -196,9 +262,9 @@ pub(crate) async fn stream_chat(
 
 pub(crate) async fn authenticate(
     state: &ProxyState,
-    headers: &HeaderMap,
+    token: Option<&str>,
 ) -> Result<VirtualKey, ProxyError> {
-    let Some(token) = bearer(headers) else {
+    let Some(token) = token else {
         return Err(ProxyError::unauthorized("invalid_api_key"));
     };
     let hash = sha256_hex(token.as_bytes());
@@ -213,7 +279,7 @@ pub(crate) async fn authenticate(
 async fn authenticate_pg(pool: &PgPool, hash: &str) -> Result<VirtualKey, ProxyError> {
     sqlx::query_as(
         r#"
-        select id
+        select id, rpm_limit
         from virtual_keys
         where key_hash = $1 and revoked_at is null
         "#,
@@ -227,38 +293,49 @@ async fn authenticate_pg(pool: &PgPool, hash: &str) -> Result<VirtualKey, ProxyE
 async fn authenticate_local(state: &ProxyState, hash: &str) -> Result<VirtualKey, ProxyError> {
     if let Some(key) = state.local_keys.lock().unwrap().get(hash) {
         if key.expires_at > Instant::now() {
-            return Ok(VirtualKey { id: key.id });
+            return Ok(VirtualKey {
+                id: key.id,
+                rpm_limit: key.rpm_limit,
+            });
         }
     }
 
     let key = authenticate_pg(&state.pool, hash).await?;
-    cache_local_key(state, hash, key.id);
+    cache_local_key(state, hash, &key);
     Ok(key)
 }
 
 async fn authenticate_redis(state: &ProxyState, hash: &str) -> Result<VirtualKey, ProxyError> {
     if let Some(key) = state.local_keys.lock().unwrap().get(hash) {
         if key.expires_at > Instant::now() {
-            return Ok(VirtualKey { id: key.id });
+            return Ok(VirtualKey {
+                id: key.id,
+                rpm_limit: key.rpm_limit,
+            });
         }
     }
 
     if let Some(redis) = &state.redis {
-        if let Ok(Some(id)) = redis_get(redis, &format!("vk:{hash}")).await {
-            if let Ok(id) = Uuid::parse_str(&id) {
-                cache_local_key(state, hash, id);
-                return Ok(VirtualKey { id });
+        if let Ok(Some(value)) = redis_get(redis, &format!("vk:{hash}")).await {
+            if let Some(key) = parse_cached_key(&value) {
+                cache_local_key(state, hash, &key);
+                return Ok(key);
+            }
+            if Uuid::parse_str(&value).is_ok() {
+                let key = authenticate_pg(&state.pool, hash).await?;
+                cache_local_key(state, hash, &key);
+                return Ok(key);
             }
         }
     }
 
     let key = authenticate_pg(&state.pool, hash).await?;
-    cache_local_key(state, hash, key.id);
+    cache_local_key(state, hash, &key);
     if let Some(redis) = &state.redis {
         let _ = redis_set_ex(
             redis,
             &format!("vk:{hash}"),
-            &key.id.to_string(),
+            &format!("{}:{}", key.id, key.rpm_limit),
             state.key_cache.local_ttl_seconds,
         )
         .await;
@@ -274,14 +351,18 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
-pub(crate) async fn require_rate_limit(state: &ProxyState, key_id: Uuid) -> Result<(), ProxyError> {
+pub(crate) async fn require_key_rate_limit(
+    state: &ProxyState,
+    key_id: Uuid,
+    rpm_limit: i32,
+) -> Result<(), ProxyError> {
     match state.rate_limit.mode {
         RateLimitMode::Local => {
             if state
                 .local_limiter
                 .lock()
                 .unwrap()
-                .allow(key_id, Instant::now())
+                .allow(key_id, rpm_limit as usize, Instant::now())
             {
                 Ok(())
             } else {
@@ -292,7 +373,7 @@ pub(crate) async fn require_rate_limit(state: &ProxyState, key_id: Uuid) -> Resu
             if let Some(redis) = &state.redis {
                 let minute = time::OffsetDateTime::now_utc().unix_timestamp() / 60;
                 let count = redis_incr_minute(redis, &format!("rl:{key_id}:{minute}")).await?;
-                if count <= 60 {
+                if count <= rpm_limit as i64 {
                     Ok(())
                 } else {
                     Err(ProxyError::rate_limited("rate_limit_exceeded"))
@@ -304,14 +385,23 @@ pub(crate) async fn require_rate_limit(state: &ProxyState, key_id: Uuid) -> Resu
     }
 }
 
-fn cache_local_key(state: &ProxyState, hash: &str, id: Uuid) {
+fn cache_local_key(state: &ProxyState, hash: &str, key: &VirtualKey) {
     state.local_keys.lock().unwrap().insert(
         hash.to_owned(),
         CachedKey {
-            id,
+            id: key.id,
+            rpm_limit: key.rpm_limit,
             expires_at: Instant::now() + Duration::from_secs(state.key_cache.local_ttl_seconds),
         },
     );
+}
+
+fn parse_cached_key(value: &str) -> Option<VirtualKey> {
+    let (id, rpm_limit) = value.split_once(':')?;
+    Some(VirtualKey {
+        id: Uuid::parse_str(id).ok()?,
+        rpm_limit: rpm_limit.parse().ok()?,
+    })
 }
 
 async fn redis_get(client: &redis::Client, key: &str) -> Result<Option<String>, redis::RedisError> {
@@ -374,7 +464,7 @@ pub(crate) async fn require_model_access(
     key_id: Uuid,
     model_id: Uuid,
 ) -> Result<(), ProxyError> {
-    let row: Option<(i64,)> = sqlx::query_as(
+    let row: Option<(i32,)> = sqlx::query_as(
         r#"
         select 1
         from virtual_key_model_access
@@ -411,11 +501,12 @@ pub(crate) async fn deployments(
 
 pub(crate) async fn forward(
     client: &Client,
+    secret_resolver: &(dyn Fn(&str) -> Option<String> + Send + Sync),
     deployment: &RouteDeployment,
     body: &Value,
 ) -> Result<ProviderResult, ProxyError> {
-    let api_key = std::env::var(&deployment.api_key_env_var)
-        .map_err(|_| ProxyError::gateway("provider_api_key_missing"))?;
+    let api_key = secret_resolver(&deployment.api_key_env_var)
+        .ok_or_else(|| ProxyError::gateway("provider_api_key_missing"))?;
     let response = client
         .post(format!(
             "{}/chat/completions",
@@ -425,7 +516,7 @@ pub(crate) async fn forward(
         .json(body)
         .send()
         .await
-        .map_err(|_| ProxyError::gateway("provider_unreachable"))?;
+        .map_err(|_| ProxyError::fallbackable_gateway("provider_unreachable"))?;
     let status = response.status();
     let body = response
         .json::<Value>()
@@ -437,17 +528,18 @@ pub(crate) async fn forward(
     } else if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
         Err(ProxyError::upstream_failure(status, "provider_unavailable"))
     } else {
-        Ok(ProviderResult::CallerError { status, body })
+        Ok(ProviderResult::CallerError { status })
     }
 }
 
 async fn forward_stream(
     client: &Client,
+    secret_resolver: &(dyn Fn(&str) -> Option<String> + Send + Sync),
     deployment: &RouteDeployment,
     body: &Value,
 ) -> Result<ProviderStreamResult, ProxyError> {
-    let api_key = std::env::var(&deployment.api_key_env_var)
-        .map_err(|_| ProxyError::gateway("provider_api_key_missing"))?;
+    let api_key = secret_resolver(&deployment.api_key_env_var)
+        .ok_or_else(|| ProxyError::gateway("provider_api_key_missing"))?;
     let response = client
         .post(format!(
             "{}/chat/completions",
@@ -457,7 +549,7 @@ async fn forward_stream(
         .json(body)
         .send()
         .await
-        .map_err(|_| ProxyError::gateway("provider_unreachable"))?;
+        .map_err(|_| ProxyError::fallbackable_gateway("provider_unreachable"))?;
     let status = response.status();
 
     if status.is_success() {
@@ -465,11 +557,7 @@ async fn forward_stream(
     } else if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
         Err(ProxyError::upstream_failure(status, "provider_unavailable"))
     } else {
-        let body = response
-            .json::<Value>()
-            .await
-            .unwrap_or_else(|_| json!({ "error": { "message": "invalid provider response" } }));
-        Ok(ProviderStreamResult::CallerError { status, body })
+        Ok(ProviderStreamResult::CallerError { status })
     }
 }
 
@@ -499,24 +587,23 @@ fn sha256_hex(input: &[u8]) -> String {
 }
 
 struct KeyRateLimiter {
-    max_per_minute: usize,
     hits: HashMap<Uuid, VecDeque<Instant>>,
 }
 
 struct CachedKey {
     id: Uuid,
+    rpm_limit: i32,
     expires_at: Instant,
 }
 
 impl KeyRateLimiter {
-    fn new(max_per_minute: usize) -> Self {
+    fn new() -> Self {
         Self {
-            max_per_minute,
             hits: HashMap::new(),
         }
     }
 
-    fn allow(&mut self, key_id: Uuid, now: Instant) -> bool {
+    fn allow(&mut self, key_id: Uuid, max_per_minute: usize, now: Instant) -> bool {
         let hits = self.hits.entry(key_id).or_default();
         while hits
             .front()
@@ -524,7 +611,7 @@ impl KeyRateLimiter {
         {
             hits.pop_front();
         }
-        if hits.len() >= self.max_per_minute {
+        if hits.len() >= max_per_minute {
             return false;
         }
         hits.push_back(now);
@@ -727,7 +814,7 @@ fn token_value(value: &Value, name: &str) -> Option<i32> {
 
 pub(crate) enum ProviderResult {
     Success { status: StatusCode, body: Value },
-    CallerError { status: StatusCode, body: Value },
+    CallerError { status: StatusCode },
 }
 
 enum ProviderStreamResult {
@@ -737,13 +824,13 @@ enum ProviderStreamResult {
     },
     CallerError {
         status: StatusCode,
-        body: Value,
     },
 }
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct VirtualKey {
     pub(crate) id: Uuid,
+    pub(crate) rpm_limit: i32,
 }
 
 #[derive(sqlx::FromRow)]
@@ -761,6 +848,7 @@ pub(crate) struct ProxyError {
     upstream_status: Option<StatusCode>,
     kind: &'static str,
     pub(crate) code: &'static str,
+    pub(crate) fallbackable: bool,
 }
 
 impl ProxyError {
@@ -788,10 +876,17 @@ impl ProxyError {
         Self::new(StatusCode::BAD_GATEWAY, "gateway_error", code)
     }
 
+    pub(crate) fn fallbackable_gateway(code: &'static str) -> Self {
+        Self {
+            fallbackable: true,
+            ..Self::gateway(code)
+        }
+    }
+
     fn upstream_failure(status: StatusCode, code: &'static str) -> Self {
         Self {
             upstream_status: Some(status),
-            ..Self::gateway(code)
+            ..Self::fallbackable_gateway(code)
         }
     }
 
@@ -805,6 +900,7 @@ impl ProxyError {
             upstream_status: None,
             kind,
             code,
+            fallbackable: false,
         }
     }
 }
@@ -820,29 +916,24 @@ impl IntoResponse for ProxyError {
     fn into_response(self) -> Response {
         (
             self.status,
-            Json(ErrorResponse {
-                error: ErrorBody {
-                    message: self.code,
-                    error_type: self.kind,
-                    code: self.code,
-                },
-            }),
+            Json(error_body_with_kind(self.kind, self.code)),
         )
             .into_response()
     }
 }
 
-#[derive(Serialize)]
-struct ErrorResponse {
-    error: ErrorBody,
+pub(crate) fn error_body(code: &'static str) -> Value {
+    error_body_with_kind("gateway_error", code)
 }
 
-#[derive(Serialize)]
-struct ErrorBody {
-    message: &'static str,
-    #[serde(rename = "type")]
-    error_type: &'static str,
-    code: &'static str,
+fn error_body_with_kind(kind: &'static str, code: &'static str) -> Value {
+    json!({
+        "error": {
+            "message": code,
+            "type": kind,
+            "code": code
+        }
+    })
 }
 
 #[cfg(test)]
@@ -992,6 +1083,57 @@ mod tests {
         let log = latest_log(&pool).await;
         assert_eq!(log.0, 429);
         assert!(log.2);
+    }
+
+    #[tokio::test]
+    async fn missing_provider_secret_does_not_fallback() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed provider secret test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let missing = upstream(StatusCode::OK, r#"{"id":"should-not-call"}"#).await;
+        let winning = upstream(StatusCode::OK, r#"{"id":"should-not-fallback"}"#).await;
+        let fixture = seed_route(&pool, &missing, 10).await;
+        seed_deployment(&pool, fixture.model_id, &winning, 20).await;
+        sqlx::query("update providers set api_key_env_var = $2 where id = $1")
+            .bind(fixture.provider_id)
+            .bind(format!(
+                "REVUE_HUB_MISSING_PROVIDER_KEY_{}",
+                Uuid::now_v7().simple()
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let response = chat_once(router(pool.clone()), &fixture.plaintext_key).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            json_body(response).await["error"]["code"],
+            "provider_api_key_missing"
+        );
+        assert!(!latest_log(&pool).await.2);
+    }
+
+    #[tokio::test]
+    async fn provider_4xx_uses_gateway_error_envelope() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed provider 4xx test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = upstream(StatusCode::BAD_REQUEST, r#"{"provider":"shape"}"#).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+
+        let response = chat_once(router(pool), &fixture.plaintext_key).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = json_body(response).await;
+        assert_eq!(body["error"]["code"], "provider_error");
+        assert_eq!(body["error"]["type"], "gateway_error");
     }
 
     #[tokio::test]
@@ -1184,7 +1326,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_rate_limit_rejects_sixty_first_request() {
+    async fn local_rate_limit_uses_virtual_key_rpm_limit() {
         let Some(pool) = integration_pool().await else {
             eprintln!(
                 "skipping postgres-backed local rate limit test; set REVUE_HUB_TEST_DATABASE_URL"
@@ -1193,9 +1335,10 @@ mod tests {
         };
         let upstream = upstream(StatusCode::OK, r#"{"id":"chatcmpl-test"}"#).await;
         let fixture = seed_route(&pool, &upstream, 10).await;
+        set_key_rpm(&pool, fixture.key_id, 2).await;
         let app = router(pool);
 
-        for _ in 0..60 {
+        for _ in 0..2 {
             assert_eq!(
                 chat_once(app.clone(), &fixture.plaintext_key)
                     .await
@@ -1308,6 +1451,56 @@ mod tests {
         assert_eq!(
             chat_once(second, &fixture.plaintext_key).await.status(),
             StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn key_cache_redis_uses_cached_rpm_limit_without_postgres_read() {
+        let Ok(redis_url) = std::env::var("REVUE_HUB_TEST_REDIS_URL") else {
+            eprintln!("skipping redis-backed key rpm cache test; set REVUE_HUB_TEST_REDIS_URL");
+            return;
+        };
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed redis key rpm cache test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = upstream(StatusCode::OK, r#"{"id":"chatcmpl-test"}"#).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        set_key_rpm(&pool, fixture.key_id, 2).await;
+        let config = KeyCacheConfig {
+            mode: KeyCacheMode::Redis,
+            local_ttl_seconds: 60,
+        };
+        let rate_limit = RateLimitConfig {
+            mode: RateLimitMode::Local,
+        };
+
+        let first = router_with_config(
+            pool.clone(),
+            config.clone(),
+            rate_limit.clone(),
+            redis_url.clone(),
+        );
+        assert_eq!(
+            chat_once(first, &fixture.plaintext_key).await.status(),
+            StatusCode::OK
+        );
+        set_key_rpm(&pool, fixture.key_id, 60).await;
+
+        let second = router_with_config(pool, config, rate_limit, redis_url);
+        for _ in 0..2 {
+            assert_eq!(
+                chat_once(second.clone(), &fixture.plaintext_key)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            chat_once(second, &fixture.plaintext_key).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
         );
     }
 
@@ -1437,7 +1630,7 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query("insert into virtual_keys (id, name, key_hash, key_prefix, key_kind) values ($1, 'test-key', $2, $3, 'test')")
+        sqlx::query("insert into virtual_keys (id, name, key_hash, key_prefix, key_kind, rpm_limit) values ($1, 'test-key', $2, $3, 'test', 60)")
             .bind(key_id)
             .bind(sha256_hex(plaintext_key.as_bytes()))
             .bind(&plaintext_key[..16])
@@ -1456,6 +1649,7 @@ mod tests {
         Fixture {
             key_id,
             model_id,
+            provider_id,
             plaintext_key,
         }
     }
@@ -1508,6 +1702,15 @@ mod tests {
             .unwrap();
     }
 
+    async fn set_key_rpm(pool: &PgPool, key_id: Uuid, rpm_limit: i32) {
+        sqlx::query("update virtual_keys set rpm_limit = $2 where id = $1")
+            .bind(key_id)
+            .bind(rpm_limit)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
     async fn latest_log(pool: &PgPool) -> (i32, Option<i32>, bool) {
         for _ in 0..20 {
             if let Some(row) = sqlx::query_as::<_, (i32, Option<i32>, bool)>(
@@ -1534,6 +1737,7 @@ mod tests {
     struct Fixture {
         key_id: Uuid,
         model_id: Uuid,
+        provider_id: Uuid,
         plaintext_key: String,
     }
 }
