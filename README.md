@@ -1,33 +1,38 @@
 # Revue Hub
 
-Revue Hub is a Rust-based AI Gateway for internal teams. It provides one controlled entry point for LLM calls, covering unified API access, model routing, virtual keys, usage auditing, and observability.
+[中文](README.zh-CN.md)
 
-## Positioning
+Revue Hub is a Rust-based AI Gateway for internal teams. It provides one controlled entry point for LLM calls, with OpenAI-compatible chat completions, virtual keys, model routing, usage records, metrics, and a lightweight admin console.
 
-This project is not a desktop gateway clone. WaLiAPI is used as a feature reference, while LiteLLM, Kong, and Envoy are used as architecture references.
+## Why This Project Exists
 
-The goal is to build a resume-grade AI infrastructure backend that demonstrates:
+Teams often end up with LLM calls scattered across services, scripts, and personal API keys. Revue Hub puts those calls behind one gateway so teams can manage access, routing, fallback, usage, and observability in one place.
 
-- Rust async HTTP services with `tokio` and `axum`
-- streaming proxy behavior for chat completions
-- provider routing, fallback, and health-aware traffic control
-- team-facing access control through virtual keys
-- usage tracking, structured logs, and Prometheus metrics
-- PostgreSQL-backed gateway state and audit data
-- a lightweight admin console for day-to-day gateway operations
+It is also meant to demonstrate practical backend engineering with Rust:
+
+- async HTTP services with `tokio` and `axum`
+- OpenAI-compatible proxying for chat completions
+- streaming and non-streaming responses
+- virtual key authentication and model access control
+- provider routing, fallback, and retry boundaries
+- PostgreSQL-backed gateway state and request audit data
+- optional Redis-backed cache and rate-limit paths
+- Prometheus-style metrics and structured tracing logs
+- a small admin console for day-to-day gateway operations
 
 ## v0.1.0 Scope
 
-v0.1.0 focuses on the smallest useful team gateway:
+v0.1.0 focuses on the smallest useful internal AI gateway:
 
-- OpenAI-compatible `POST /v1/chat/completions`
+- `POST /v1/chat/completions`
 - streaming and non-streaming response proxying
 - virtual key authentication
-- model-to-provider routing from configuration or database state
-- fallback to a secondary deployment when the primary provider fails
-- request audit records: team, key, model, provider, latency, status, token usage
-- Prometheus metrics and structured tracing logs
-- admin pages for dashboard, models, keys, and requests
+- model-to-provider routing from PostgreSQL state
+- fallback to another deployment when the primary provider fails
+- per-virtual-key requests-per-minute rate limiting
+- request logs with model, provider, status, latency, fallback flag, and token usage
+- admin APIs and admin console for providers, models, deployments, virtual keys, requests, and metrics
+- local mock OpenAI flow for end-to-end testing without a real OpenAI API key
 
 ## Out Of Scope For v0.1.0
 
@@ -41,18 +46,13 @@ v0.1.0 focuses on the smallest useful team gateway:
 
 These can be added after the core gateway path is stable.
 
-## Architecture Direction
+## Architecture
 
-Revue Hub will use a control-plane/data-plane split:
+Revue Hub uses a simple control-plane and data-plane split.
 
-- **Data plane**: hot request path for auth, routing, proxying, streaming, fallback, and metrics.
-- **Control plane**: admin UI and management APIs for models, providers, virtual keys, routing rules, and usage review.
+The data plane handles the hot request path: virtual key authentication, model access checks, rate limiting, routing, provider forwarding, streaming, fallback, metrics, and request logs.
 
-This keeps the request path small while still making the project visible and usable as a portfolio system.
-
-## Roadmap
-
-See [docs/roadmap.md](docs/roadmap.md).
+The control plane handles admin-facing operations: managing providers, models, model deployments, virtual keys, model access, usage review, and metrics.
 
 ## Local Development
 
@@ -69,11 +69,17 @@ $env:REVUE_HUB_ADMIN_TOKEN="change-me-local-admin-token"
 cargo run
 ```
 
+Open the admin console:
+
+```text
+http://127.0.0.1:3000/admin
+```
+
 The default configuration lives in [config/default.toml](config/default.toml). Environment values from [.env.example](.env.example) can override the TOML defaults.
 
-### Mock OpenAI E2E
+## Mock OpenAI E2E
 
-Use the mock provider when you want to test the gateway without a real OpenAI API key.
+Use the mock provider when you want to test the full gateway flow without a real OpenAI API key.
 
 Start PostgreSQL and Redis:
 
@@ -97,7 +103,7 @@ $env:NO_PROXY="127.0.0.1,localhost"
 cargo run
 ```
 
-Open `http://127.0.0.1:3000/admin`, enter the Admin Token, create a Virtual Key for `gpt-4o-mini`, and call the gateway with the returned plaintext key:
+Open `http://127.0.0.1:3000/admin`, enter the admin token, create a virtual key for `gpt-4o-mini`, and call the gateway with the returned plaintext key:
 
 ```powershell
 curl.exe http://127.0.0.1:3000/v1/chat/completions `
@@ -106,8 +112,35 @@ curl.exe http://127.0.0.1:3000/v1/chat/completions `
   -d '{\"model\":\"gpt-4o-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello in one short sentence.\"}]}'
 ```
 
-## Architecture Decisions
+Expected response:
 
-- [ADR-001: Position Revue Hub v0.1.0 As An Internal Team AI Gateway](docs/adr/ADR-001-position-internal-team-ai-gateway.md)
-- [ADR-002: Select Initial Technology Stack For v0.1.0](docs/adr/ADR-002-select-initial-technology-stack.md)
-- [ADR-003: Use Request Lifecycle Gateway Architecture For v0.1.0](docs/adr/ADR-003-use-request-lifecycle-gateway-architecture.md)
+```json
+{
+    "id": "chatcmpl-mock",
+    "object": "chat.completion",
+    "model": "gpt-4o-mini"
+}
+```
+
+## Testing
+
+Run the default checks:
+
+```powershell
+cargo test --locked
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+```
+
+Run PostgreSQL and Redis backed tests:
+
+```powershell
+docker compose up -d
+
+$env:REVUE_HUB_TEST_DATABASE_URL="postgres://revue_hub:revue_hub@localhost:5432/revue_hub"
+$env:REVUE_HUB_TEST_REDIS_URL="redis://localhost:6379/0"
+
+cargo test --locked -- --test-threads=1
+```
+
+For repeatable integration testing, use a clean temporary database instead of the local development database.
