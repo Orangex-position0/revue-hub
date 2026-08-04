@@ -13,13 +13,31 @@ pass_filenames = false
 stages = ["pre-commit"]
 
 [[repos.hooks]]
+id = "check"
+name = "cargo check"
+language = "system"
+entry = "cargo check --locked --all-targets --all-features"
+files = "(\\.rs$|(^|/)Cargo\\.(toml|lock)$)"
+pass_filenames = false
+stages = ["pre-commit"]
+
+[[repos.hooks]]
+id = "cargo-todo"
+name = "cargo todo"
+language = "system"
+entry = "cargo todo"
+files = "(\\.rs$|(^|/)Cargo\\.toml$)"
+pass_filenames = false
+stages = ["pre-commit"]
+
+[[repos.hooks]]
 id = "clippy"
 name = "cargo clippy"
 language = "system"
 entry = "cargo clippy --locked --all-targets --all-features -- -D warnings"
-files = "(\\.rs$|(^|/)Cargo\\.(toml|lock)$)"
 pass_filenames = false
-stages = ["pre-commit"]
+always_run = true
+stages = ["pre-push"]
 
 [[repos.hooks]]
 id = "test"
