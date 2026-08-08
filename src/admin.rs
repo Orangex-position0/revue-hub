@@ -7,15 +7,15 @@ use std::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{get, patch, post},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Transaction};
-use time::OffsetDateTime;
+use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -198,26 +198,105 @@ async fn session(
 
 async fn list_request_logs(
     State(state): State<AdminState>,
+    Query(query): Query<RequestLogQuery>,
     headers: HeaderMap,
-) -> Result<Json<Vec<RequestLog>>, AdminError> {
+) -> Result<Json<RequestLogPage>, AdminError> {
     authorize(&state, &headers)?;
+    let filters = RequestLogFilters::try_from(query)?;
 
-    let rows = sqlx::query_as(
+    let mut count_query =
+        QueryBuilder::<Postgres>::new("select count(*)::bigint from request_logs l");
+    append_request_log_filters(&mut count_query, &filters);
+    let (total,): (i64,) = count_query.build_query_as().fetch_one(&state.pool).await?;
+
+    let mut rows_query = QueryBuilder::<Postgres>::new(
         r#"
         select
-            l.id, l.model_name, p.name as provider_name, l.status_code, l.latency_ms,
+            l.id, l.virtual_key_id, l.model_id, l.model_name,
+            l.provider_id, p.name as provider_name, l.status_code, l.latency_ms,
             l.fallback_used, l.error_code, l.error_message,
             l.prompt_tokens, l.completion_tokens, l.total_tokens, l.created_at
         from request_logs l
         left join providers p on p.id = l.provider_id
-        order by l.created_at desc
-        limit 100
         "#,
-    )
-    .fetch_all(&state.pool)
-    .await?;
+    );
+    append_request_log_filters(&mut rows_query, &filters);
+    rows_query
+        .push(" order by l.created_at desc, l.id desc limit ")
+        .push_bind(filters.limit)
+        .push(" offset ")
+        .push_bind(filters.offset);
 
-    Ok(Json(rows))
+    let rows = rows_query.build_query_as().fetch_all(&state.pool).await?;
+
+    Ok(Json(RequestLogPage {
+        data: rows,
+        limit: filters.limit,
+        offset: filters.offset,
+        total,
+    }))
+}
+
+fn append_request_log_filters(query: &mut QueryBuilder<'_, Postgres>, filters: &RequestLogFilters) {
+    let mut has_filter = false;
+
+    if let Some(created_from) = filters.created_from {
+        push_request_log_filter_prefix(query, &mut has_filter);
+        query.push("l.created_at >= ").push_bind(created_from);
+    }
+    if let Some(created_to) = filters.created_to {
+        push_request_log_filter_prefix(query, &mut has_filter);
+        query.push("l.created_at < ").push_bind(created_to);
+    }
+    if let Some(virtual_key_id) = filters.virtual_key_id {
+        push_request_log_filter_prefix(query, &mut has_filter);
+        query.push("l.virtual_key_id = ").push_bind(virtual_key_id);
+    }
+    if let Some(provider_id) = filters.provider_id {
+        push_request_log_filter_prefix(query, &mut has_filter);
+        query.push("l.provider_id = ").push_bind(provider_id);
+    }
+    if let Some(model_id) = filters.model_id {
+        push_request_log_filter_prefix(query, &mut has_filter);
+        query.push("l.model_id = ").push_bind(model_id);
+    }
+    if let Some(model_name) = &filters.model_name {
+        push_request_log_filter_prefix(query, &mut has_filter);
+        query.push("l.model_name = ").push_bind(model_name.clone());
+    }
+    if let Some(status_code) = filters.status_code {
+        push_request_log_filter_prefix(query, &mut has_filter);
+        query.push("l.status_code = ").push_bind(status_code);
+    }
+    if let Some(status_min) = filters.status_min {
+        push_request_log_filter_prefix(query, &mut has_filter);
+        query.push("l.status_code >= ").push_bind(status_min);
+    }
+    if let Some(status_max) = filters.status_max {
+        push_request_log_filter_prefix(query, &mut has_filter);
+        query.push("l.status_code <= ").push_bind(status_max);
+    }
+    if let Some(error_code) = &filters.error_code {
+        push_request_log_filter_prefix(query, &mut has_filter);
+        query.push("l.error_code = ").push_bind(error_code.clone());
+    }
+    if let Some(has_error) = filters.has_error {
+        push_request_log_filter_prefix(query, &mut has_filter);
+        if has_error {
+            query.push("(l.error_code is not null or l.status_code >= 400)");
+        } else {
+            query.push("(l.error_code is null and l.status_code < 400)");
+        }
+    }
+}
+
+fn push_request_log_filter_prefix(query: &mut QueryBuilder<'_, Postgres>, has_filter: &mut bool) {
+    if *has_filter {
+        query.push(" and ");
+    } else {
+        query.push(" where ");
+        *has_filter = true;
+    }
 }
 
 async fn dashboard(
@@ -863,7 +942,10 @@ pub(crate) struct VirtualKey {
 #[derive(Debug, Serialize, sqlx::FromRow)]
 struct RequestLog {
     id: Uuid,
+    virtual_key_id: Option<Uuid>,
+    model_id: Option<Uuid>,
     model_name: Option<String>,
+    provider_id: Option<Uuid>,
     provider_name: Option<String>,
     status_code: i32,
     latency_ms: i32,
@@ -875,6 +957,121 @@ struct RequestLog {
     total_tokens: Option<i32>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Serialize)]
+struct RequestLogPage {
+    data: Vec<RequestLog>,
+    limit: i64,
+    offset: i64,
+    total: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RequestLogQuery {
+    limit: Option<String>,
+    offset: Option<String>,
+    created_from: Option<String>,
+    created_to: Option<String>,
+    virtual_key_id: Option<String>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    model_name: Option<String>,
+    status_code: Option<String>,
+    status_min: Option<String>,
+    status_max: Option<String>,
+    error_code: Option<String>,
+    has_error: Option<String>,
+}
+
+struct RequestLogFilters {
+    limit: i64,
+    offset: i64,
+    created_from: Option<OffsetDateTime>,
+    created_to: Option<OffsetDateTime>,
+    virtual_key_id: Option<Uuid>,
+    provider_id: Option<Uuid>,
+    model_id: Option<Uuid>,
+    model_name: Option<String>,
+    status_code: Option<i32>,
+    status_min: Option<i32>,
+    status_max: Option<i32>,
+    error_code: Option<String>,
+    has_error: Option<bool>,
+}
+
+impl TryFrom<RequestLogQuery> for RequestLogFilters {
+    type Error = AdminError;
+
+    fn try_from(query: RequestLogQuery) -> Result<Self, Self::Error> {
+        let limit = parse_optional_i64(query.limit.as_deref())?.unwrap_or(50);
+        if !(1..=200).contains(&limit) {
+            return Err(AdminError::InvalidInput);
+        }
+        let offset = parse_optional_i64(query.offset.as_deref())?.unwrap_or(0);
+        if offset < 0 {
+            return Err(AdminError::InvalidInput);
+        }
+
+        Ok(Self {
+            limit,
+            offset,
+            created_from: parse_optional_time(query.created_from.as_deref())?,
+            created_to: parse_optional_time(query.created_to.as_deref())?,
+            virtual_key_id: parse_optional_uuid(query.virtual_key_id.as_deref())?,
+            provider_id: parse_optional_uuid(query.provider_id.as_deref())?,
+            model_id: parse_optional_uuid(query.model_id.as_deref())?,
+            model_name: query.model_name,
+            status_code: parse_optional_status(query.status_code.as_deref())?,
+            status_min: parse_optional_status(query.status_min.as_deref())?,
+            status_max: parse_optional_status(query.status_max.as_deref())?,
+            error_code: query.error_code,
+            has_error: parse_optional_bool(query.has_error.as_deref())?,
+        })
+    }
+}
+
+fn parse_optional_i64(value: Option<&str>) -> Result<Option<i64>, AdminError> {
+    value
+        .map(|value| value.parse().map_err(|_| AdminError::InvalidInput))
+        .transpose()
+}
+
+fn parse_optional_status(value: Option<&str>) -> Result<Option<i32>, AdminError> {
+    let Some(status) = value
+        .map(|value| value.parse::<i32>().map_err(|_| AdminError::InvalidInput))
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+
+    if (100..=599).contains(&status) {
+        Ok(Some(status))
+    } else {
+        Err(AdminError::InvalidInput)
+    }
+}
+
+fn parse_optional_uuid(value: Option<&str>) -> Result<Option<Uuid>, AdminError> {
+    value
+        .map(|value| Uuid::parse_str(value).map_err(|_| AdminError::InvalidInput))
+        .transpose()
+}
+
+fn parse_optional_time(value: Option<&str>) -> Result<Option<OffsetDateTime>, AdminError> {
+    value
+        .map(|value| OffsetDateTime::parse(value, &Rfc3339).map_err(|_| AdminError::InvalidInput))
+        .transpose()
+}
+
+fn parse_optional_bool(value: Option<&str>) -> Result<Option<bool>, AdminError> {
+    value
+        .map(|value| match value {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(AdminError::InvalidInput),
+        })
+        .transpose()
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -1459,11 +1656,11 @@ mod tests {
         let app = router("test-admin-token".to_owned(), pool);
 
         let logs = get_json(app.clone(), "/admin/api/request-logs").await;
-        assert_eq!(logs[0]["model_name"], "metrics-model");
-        assert_eq!(logs[0]["provider_name"], "metrics-provider");
-        assert_eq!(logs[0]["fallback_used"], true);
-        assert!(logs[0].get("api_key_env_var").is_none());
-        assert!(logs[0].get("plaintext_key").is_none());
+        assert_eq!(logs["data"][0]["model_name"], "metrics-model");
+        assert_eq!(logs["data"][0]["provider_name"], "metrics-provider");
+        assert_eq!(logs["data"][0]["fallback_used"], true);
+        assert!(logs["data"][0].get("api_key_env_var").is_none());
+        assert!(logs["data"][0].get("plaintext_key").is_none());
 
         let dashboard = get_json(app.clone(), "/admin/api/dashboard").await;
         assert_eq!(dashboard["request_count"], 1);
@@ -1477,6 +1674,188 @@ mod tests {
         assert!(metrics.contains("revue_hub_errors_total 1"));
         assert!(metrics.contains("revue_hub_error_rate 1"));
         assert!(metrics.contains("revue_hub_tokens_total 5"));
+    }
+
+    #[tokio::test]
+    async fn request_logs_are_paginated_deterministically() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed request log pagination test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool.clone());
+        let provider_id = insert_provider(&pool, "pagination-provider").await;
+        let model_id = insert_model(&pool, "pagination-model").await;
+        let virtual_key_id = insert_virtual_key(&pool, "pagination-key").await;
+        let oldest = Uuid::now_v7();
+        let middle = Uuid::now_v7();
+        let newest = Uuid::now_v7();
+
+        insert_request_log(
+            &pool,
+            TestRequestLog {
+                id: oldest,
+                virtual_key_id,
+                model_id,
+                model_name: Some("pagination-model"),
+                provider_id,
+                status_code: 200,
+                error_code: None,
+                created_at: OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+            },
+        )
+        .await;
+        insert_request_log(
+            &pool,
+            TestRequestLog {
+                id: middle,
+                virtual_key_id,
+                model_id,
+                model_name: Some("pagination-model"),
+                provider_id,
+                status_code: 201,
+                error_code: None,
+                created_at: OffsetDateTime::from_unix_timestamp(1_800_000_001).unwrap(),
+            },
+        )
+        .await;
+        insert_request_log(
+            &pool,
+            TestRequestLog {
+                id: newest,
+                virtual_key_id,
+                model_id,
+                model_name: Some("pagination-model"),
+                provider_id,
+                status_code: 202,
+                error_code: None,
+                created_at: OffsetDateTime::from_unix_timestamp(1_800_000_002).unwrap(),
+            },
+        )
+        .await;
+
+        let page = get_json(app.clone(), "/admin/api/request-logs?limit=1&offset=1").await;
+        assert_eq!(page["limit"], 1);
+        assert_eq!(page["offset"], 1);
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["data"].as_array().unwrap().len(), 1);
+        assert_eq!(page["data"][0]["id"], middle.to_string());
+        assert_eq!(
+            page["data"][0]["virtual_key_id"],
+            virtual_key_id.to_string()
+        );
+        assert_eq!(page["data"][0]["model_id"], model_id.to_string());
+        assert_eq!(page["data"][0]["provider_id"], provider_id.to_string());
+
+        let empty_page = get_json(app, "/admin/api/request-logs?limit=50&offset=99").await;
+        assert_eq!(empty_page["total"], 3);
+        assert!(empty_page["data"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn request_logs_support_admin_filters() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed request log filter test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool.clone());
+        let provider_id = insert_provider(&pool, "filter-provider").await;
+        let other_provider_id = insert_provider(&pool, "other-filter-provider").await;
+        let model_id = insert_model(&pool, "filter-model").await;
+        let other_model_id = insert_model(&pool, "other-filter-model").await;
+        let virtual_key_id = insert_virtual_key(&pool, "filter-key").await;
+        let other_virtual_key_id = insert_virtual_key(&pool, "other-filter-key").await;
+        let matching = Uuid::now_v7();
+
+        insert_request_log(
+            &pool,
+            TestRequestLog {
+                id: matching,
+                virtual_key_id,
+                model_id,
+                model_name: Some("filter-model"),
+                provider_id,
+                status_code: 429,
+                error_code: Some("budget_exhausted"),
+                created_at: OffsetDateTime::from_unix_timestamp(1_800_000_010).unwrap(),
+            },
+        )
+        .await;
+        insert_request_log(
+            &pool,
+            TestRequestLog {
+                id: Uuid::now_v7(),
+                virtual_key_id: other_virtual_key_id,
+                model_id: other_model_id,
+                model_name: Some("other-filter-model"),
+                provider_id: other_provider_id,
+                status_code: 200,
+                error_code: None,
+                created_at: OffsetDateTime::from_unix_timestamp(1_800_000_020).unwrap(),
+            },
+        )
+        .await;
+
+        let page = get_json(
+            app.clone(),
+            &format!(
+                "/admin/api/request-logs?created_from=2027-01-15T08:00:00Z&created_to=2027-01-15T08:00:20Z&virtual_key_id={virtual_key_id}&provider_id={provider_id}&model_id={model_id}&model_name=filter-model&status_code=429&status_min=400&status_max=499&error_code=budget_exhausted&has_error=true"
+            ),
+        )
+        .await;
+
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["data"][0]["id"], matching.to_string());
+        assert!(page["data"][0].get("plaintext_key").is_none());
+        assert!(page["data"][0].get("key_hash").is_none());
+        assert!(page["data"][0].get("api_key_env_var").is_none());
+
+        let success_page = get_json(app, "/admin/api/request-logs?has_error=false").await;
+        assert_eq!(success_page["total"], 1);
+        assert_eq!(success_page["data"][0]["status_code"], 200);
+    }
+
+    #[tokio::test]
+    async fn request_logs_reject_invalid_query_parameters() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed request log validation test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool);
+
+        assert_eq!(
+            get_status(app.clone(), "/admin/api/request-logs?limit=201").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get_status(app.clone(), "/admin/api/request-logs?offset=-1").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get_status(
+                app.clone(),
+                "/admin/api/request-logs?created_from=2026-08-08T10:00:00"
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get_status(app, "/admin/api/request-logs?virtual_key_id=not-a-uuid").await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn request_logs_reject_invalid_query_parameters_before_database_access() {
+        assert_eq!(
+            get_status(test_router(), "/admin/api/request-logs?limit=201").await,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     async fn integration_pool() -> Option<PgPool> {
@@ -1494,6 +1873,79 @@ mod tests {
             .ok()?;
 
         Some(pool)
+    }
+
+    async fn insert_provider(pool: &PgPool, name: &str) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "insert into providers (id, name, base_url, api_key_env_var) values ($1, $2, 'https://example.test/v1', 'TEST_PROVIDER_KEY')",
+        )
+        .bind(id)
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn insert_model(pool: &PgPool, name: &str) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query("insert into models (id, name) values ($1, $2)")
+            .bind(id)
+            .bind(name)
+            .execute(pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    async fn insert_virtual_key(pool: &PgPool, name: &str) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "insert into virtual_keys (id, name, key_hash, key_prefix, key_kind) values ($1, $2, $3, $4, 'test')",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(format!("{name}-hash"))
+        .bind(format!("{name}-prefix"))
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    struct TestRequestLog {
+        id: Uuid,
+        virtual_key_id: Uuid,
+        model_id: Uuid,
+        model_name: Option<&'static str>,
+        provider_id: Uuid,
+        status_code: i32,
+        error_code: Option<&'static str>,
+        created_at: OffsetDateTime,
+    }
+
+    async fn insert_request_log(pool: &PgPool, log: TestRequestLog) {
+        sqlx::query(
+            r#"
+            insert into request_logs (
+                id, virtual_key_id, model_id, model_name, provider_id,
+                status_code, latency_ms, error_code, created_at
+            )
+            values ($1, $2, $3, $4, $5, $6, 10, $7, $8)
+            "#,
+        )
+        .bind(log.id)
+        .bind(log.virtual_key_id)
+        .bind(log.model_id)
+        .bind(log.model_name)
+        .bind(log.provider_id)
+        .bind(log.status_code)
+        .bind(log.error_code)
+        .bind(log.created_at)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     async fn post_json(app: Router, uri: &str, body: &str) -> Value {
@@ -1573,6 +2025,19 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn get_status(app: Router, uri: &str) -> StatusCode {
+        app.oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("authorization", "Bearer test-admin-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
     }
 
     async fn get_text(app: Router, uri: &str) -> String {
