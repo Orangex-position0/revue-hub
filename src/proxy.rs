@@ -10,10 +10,11 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use futures_util::StreamExt;
 use reqwest::Client;
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -79,6 +80,7 @@ pub fn router_with_secret_resolver(
 
     Router::new()
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/models", get(list_models))
         .with_state(ProxyState {
             pool,
             client: Client::builder()
@@ -92,6 +94,27 @@ pub fn router_with_secret_resolver(
             local_limiter: Arc::new(Mutex::new(KeyRateLimiter::new())),
             redis,
         })
+}
+
+async fn list_models(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+) -> Result<Json<OpenAiModelList>, ProxyError> {
+    let key = authenticate(&state, bearer(&headers)).await?;
+    let models = available_models(&state.pool, key.id).await?;
+
+    Ok(Json(OpenAiModelList {
+        object: "list",
+        data: models
+            .into_iter()
+            .map(|id| OpenAiModel {
+                id,
+                object: "model",
+                created: 0,
+                owned_by: "revue-hub",
+            })
+            .collect(),
+    }))
 }
 
 async fn chat_completions(
@@ -459,24 +482,63 @@ pub(crate) async fn model_id(pool: &PgPool, model_name: &str) -> Result<Uuid, Pr
         .ok_or_else(|| ProxyError::not_found("model_not_found"))
 }
 
+pub(crate) async fn available_models(
+    pool: &PgPool,
+    key_id: Uuid,
+) -> Result<Vec<String>, ProxyError> {
+    sqlx::query_scalar(
+        r#"
+        select m.name
+        from models m
+        where m.disabled = false
+          and (
+            not exists (
+                select 1
+                from virtual_key_model_access a
+                where a.virtual_key_id = $1
+            )
+            or exists (
+                select 1
+                from virtual_key_model_access a
+                where a.virtual_key_id = $1 and a.model_id = m.id
+            )
+          )
+        order by m.created_at, m.name
+        "#,
+    )
+    .bind(key_id)
+    .fetch_all(pool)
+    .await
+    .map_err(Into::into)
+}
+
 pub(crate) async fn require_model_access(
     pool: &PgPool,
     key_id: Uuid,
     model_id: Uuid,
 ) -> Result<(), ProxyError> {
-    let row: Option<(i32,)> = sqlx::query_as(
+    let row: (bool,) = sqlx::query_as(
         r#"
-        select 1
-        from virtual_key_model_access
-        where virtual_key_id = $1 and model_id = $2
+        select
+          not exists (
+              select 1
+              from virtual_key_model_access
+              where virtual_key_id = $1
+          )
+          or exists (
+              select 1
+              from virtual_key_model_access
+              where virtual_key_id = $1 and model_id = $2
+          )
         "#,
     )
     .bind(key_id)
     .bind(model_id)
-    .fetch_optional(pool)
+    .fetch_one(pool)
     .await?;
 
-    row.map(|_| ())
+    row.0
+        .then_some(())
         .ok_or_else(|| ProxyError::forbidden("model_access_denied"))
 }
 
@@ -926,6 +988,20 @@ pub(crate) fn error_body(code: &'static str) -> Value {
     error_body_with_kind("gateway_error", code)
 }
 
+#[derive(Serialize)]
+struct OpenAiModelList {
+    object: &'static str,
+    data: Vec<OpenAiModel>,
+}
+
+#[derive(Serialize)]
+struct OpenAiModel {
+    id: String,
+    object: &'static str,
+    created: i64,
+    owned_by: &'static str,
+}
+
 fn error_body_with_kind(kind: &'static str, code: &'static str) -> Value {
     json!({
         "error": {
@@ -972,6 +1048,81 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let body = json_body(response).await;
         assert_eq!(body["error"]["code"], "invalid_api_key");
+    }
+
+    #[tokio::test]
+    async fn models_requires_virtual_key() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://revue_hub:revue_hub@localhost:5432/revue_hub")
+            .unwrap();
+
+        let response = router(pool)
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = json_body(response).await;
+        assert_eq!(body["error"]["code"], "invalid_api_key");
+    }
+
+    #[tokio::test]
+    async fn models_lists_enabled_models_available_to_key() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!("skipping postgres-backed models test; set REVUE_HUB_TEST_DATABASE_URL");
+            return;
+        };
+        let upstream = upstream(StatusCode::OK, r#"{}"#).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        let hidden_model_id = seed_model(&pool, "hidden-model", false).await;
+        let _disabled_model_id = seed_model(&pool, "disabled-model", true).await;
+        allow_model(&pool, fixture.key_id, hidden_model_id).await;
+
+        let response = models_once(router(pool), &fixture.plaintext_key).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["object"], "list");
+        assert_eq!(body["data"].as_array().unwrap().len(), 2);
+        assert_eq!(body["data"][0]["id"], "gpt-4o-mini");
+        assert_eq!(body["data"][0]["object"], "model");
+        assert_eq!(body["data"][0]["created"], 0);
+        assert_eq!(body["data"][0]["owned_by"], "revue-hub");
+        assert_eq!(body["data"][1]["id"], "hidden-model");
+    }
+
+    #[tokio::test]
+    async fn models_lists_all_enabled_models_when_key_has_no_allowlist() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed unrestricted models test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = upstream(StatusCode::OK, r#"{}"#).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        sqlx::query("delete from virtual_key_model_access where virtual_key_id = $1")
+            .bind(fixture.key_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let _second_model_id = seed_model(&pool, "second-model", false).await;
+        let _disabled_model_id = seed_model(&pool, "disabled-model", true).await;
+
+        let response = models_once(router(pool), &fixture.plaintext_key).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["object"], "list");
+        assert_eq!(body["data"].as_array().unwrap().len(), 2);
+        assert_eq!(body["data"][0]["id"], "gpt-4o-mini");
+        assert_eq!(body["data"][1]["id"], "second-model");
     }
 
     #[tokio::test]
@@ -1680,6 +1831,29 @@ mod tests {
             .unwrap();
     }
 
+    async fn seed_model(pool: &PgPool, name: &str, disabled: bool) -> Uuid {
+        let model_id = Uuid::now_v7();
+        sqlx::query("insert into models (id, name, disabled) values ($1, $2, $3)")
+            .bind(model_id)
+            .bind(name)
+            .bind(disabled)
+            .execute(pool)
+            .await
+            .unwrap();
+        model_id
+    }
+
+    async fn allow_model(pool: &PgPool, key_id: Uuid, model_id: Uuid) {
+        sqlx::query(
+            "insert into virtual_key_model_access (virtual_key_id, model_id) values ($1, $2)",
+        )
+        .bind(key_id)
+        .bind(model_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     async fn chat_once(app: Router, key: &str) -> Response {
         app.oneshot(
             Request::builder()
@@ -1688,6 +1862,19 @@ mod tests {
                 .header("authorization", format!("Bearer {key}"))
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"model":"gpt-4o-mini","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn models_once(app: Router, key: &str) -> Response {
+        app.oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/models")
+                .header("authorization", format!("Bearer {key}"))
+                .body(Body::empty())
                 .unwrap(),
         )
         .await
