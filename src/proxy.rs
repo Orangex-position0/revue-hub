@@ -8,7 +8,7 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::State,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::config::{KeyCacheConfig, KeyCacheMode, RateLimitConfig, RateLimitMode};
 
 type SecretResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+const TRACE_ID_HEADER: &str = "x-revue-trace-id";
 
 #[derive(Clone)]
 pub(crate) struct ProxyState {
@@ -122,36 +123,68 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ProxyError> {
+    let trace_id = Uuid::now_v7();
     let command = crate::usecases::chat_completion::ChatCompletionCommand {
         bearer_token: bearer(&headers).map(str::to_owned),
         body,
+        trace_id,
     };
 
     match crate::usecases::chat_completion::execute(state, command).await? {
-        crate::usecases::chat_completion::ChatCompletionResult::Json { status, body } => {
-            Ok((status, Json(body)).into_response())
-        }
-        crate::usecases::chat_completion::ChatCompletionResult::Stream { status, stream } => Ok((
+        crate::usecases::chat_completion::ChatCompletionResult::Json {
             status,
-            [(header::CONTENT_TYPE, "text/event-stream")],
-            Body::from_stream(stream),
-        )
-            .into_response()),
+            body,
+            trace_id,
+        } => Ok(with_trace_header(
+            (status, Json(body)).into_response(),
+            trace_id,
+        )),
+        crate::usecases::chat_completion::ChatCompletionResult::Stream {
+            status,
+            stream,
+            trace_id,
+        } => Ok(with_trace_header(
+            (
+                status,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(stream),
+            )
+                .into_response(),
+            trace_id,
+        )),
     }
+}
+
+fn with_trace_header(mut response: Response, trace_id: Uuid) -> Response {
+    response.headers_mut().insert(
+        TRACE_ID_HEADER,
+        HeaderValue::from_str(&trace_id.to_string()).expect("uuid is a valid header value"),
+    );
+    response
 }
 
 pub(crate) async fn stream_chat(
     state: ProxyState,
-    key_id: Uuid,
-    model_id: Uuid,
-    model_name: String,
-    deployments: Vec<RouteDeployment>,
-    mut request: Value,
-    started: Instant,
+    input: StreamChatInput,
 ) -> Result<crate::usecases::chat_completion::ChatCompletionResult, ProxyError> {
+    let StreamChatInput {
+        key_id,
+        model_id,
+        model_name,
+        deployments,
+        mut request,
+        started,
+        trace_id,
+    } = input;
+    let log_context = LogContext {
+        pool: state.pool.clone(),
+        trace_id,
+        is_streaming: true,
+    };
     let mut fallback_used = false;
     let mut last_error = None;
     for (index, deployment) in deployments.iter().enumerate() {
+        let attempt_count = index as i32 + 1;
         request["model"] = Value::String(deployment.upstream_model_name.clone());
         match forward_stream(
             &state.client,
@@ -179,13 +212,21 @@ pub(crate) async fn stream_chat(
                     pool: state.pool.clone(),
                     started,
                     base: LogBase::new(
-                        state.pool.clone(),
+                        log_context.clone(),
                         Some(key_id),
                         Some(model_id),
                         Some(model_name),
                         status,
                         started.elapsed(),
                         fallback_used,
+                    )
+                    .with_routing(
+                        attempt_count,
+                        if fallback_used {
+                            "fallback_success"
+                        } else {
+                            "primary_success"
+                        },
                     ),
                     provider_id: deployment.provider_id,
                     deployment_id: deployment.id,
@@ -218,19 +259,28 @@ pub(crate) async fn stream_chat(
                     crate::usecases::chat_completion::ChatCompletionResult::Stream {
                         status,
                         stream,
+                        trace_id,
                     },
                 );
             }
             Ok(ProviderStreamResult::CallerError { status }) => {
                 record_failure(
                     LogBase::new(
-                        state.pool.clone(),
+                        log_context.clone(),
                         Some(key_id),
                         Some(model_id),
                         Some(model_name),
                         status,
                         started.elapsed(),
                         fallback_used,
+                    )
+                    .with_routing(
+                        attempt_count,
+                        if fallback_used {
+                            "fallback_success"
+                        } else {
+                            "primary_success"
+                        },
                     ),
                     Some(deployment),
                     "provider_error",
@@ -239,6 +289,7 @@ pub(crate) async fn stream_chat(
                     crate::usecases::chat_completion::ChatCompletionResult::Json {
                         status,
                         body: error_body("provider_error"),
+                        trace_id,
                     },
                 );
             }
@@ -250,37 +301,51 @@ pub(crate) async fn stream_chat(
                 }
                 record_failure(
                     LogBase::new(
-                        state.pool.clone(),
+                        log_context.clone(),
                         Some(key_id),
                         Some(model_id),
                         Some(model_name),
                         error.log_status(),
                         started.elapsed(),
                         fallback_used,
+                    )
+                    .with_routing(
+                        if error.code == "provider_api_key_missing" {
+                            attempt_count - 1
+                        } else {
+                            attempt_count
+                        },
+                        if error.code == "provider_api_key_missing" {
+                            "not_routed"
+                        } else {
+                            "all_attempts_failed"
+                        },
                     ),
                     Some(deployment),
                     error.code,
                 );
-                return Err(ProxyError::gateway(error.code));
+                return Err(ProxyError::gateway(error.code).with_trace_id(trace_id));
             }
         }
     }
 
     let error = last_error.unwrap_or(ProxyError::gateway("provider_unavailable"));
+    let attempt_count = deployments.len() as i32;
     record_failure(
         LogBase::new(
-            state.pool.clone(),
+            log_context,
             Some(key_id),
             Some(model_id),
             Some(model_name),
             error.log_status(),
             started.elapsed(),
             fallback_used,
-        ),
+        )
+        .with_routing(attempt_count, "all_attempts_failed"),
         deployments.last(),
         error.code,
     );
-    Err(ProxyError::gateway(error.code))
+    Err(ProxyError::gateway(error.code).with_trace_id(trace_id))
 }
 
 pub(crate) async fn authenticate(
@@ -683,6 +748,7 @@ impl KeyRateLimiter {
 
 pub(crate) struct LogRecord {
     pool: PgPool,
+    trace_id: Uuid,
     virtual_key_id: Option<Uuid>,
     model_id: Option<Uuid>,
     model_name: Option<String>,
@@ -691,9 +757,22 @@ pub(crate) struct LogRecord {
     status_code: StatusCode,
     latency_ms: i32,
     fallback_used: bool,
+    is_streaming: bool,
+    attempt_count: i32,
+    routing_outcome: &'static str,
     error_code: Option<&'static str>,
     error_message: Option<&'static str>,
     usage: Usage,
+}
+
+pub(crate) struct StreamChatInput {
+    pub(crate) key_id: Uuid,
+    pub(crate) model_id: Uuid,
+    pub(crate) model_name: String,
+    pub(crate) deployments: Vec<RouteDeployment>,
+    pub(crate) request: Value,
+    pub(crate) started: Instant,
+    pub(crate) trace_id: Uuid,
 }
 
 struct StreamLogRecord {
@@ -710,6 +789,7 @@ impl StreamLogRecord {
         self.base.latency_ms = self.started.elapsed().as_millis().min(i32::MAX as u128) as i32;
         if let Err(error) = (LogRecord {
             pool: self.pool,
+            trace_id: self.base.trace_id,
             virtual_key_id: self.base.virtual_key_id,
             model_id: self.base.model_id,
             model_name: self.base.model_name,
@@ -718,6 +798,13 @@ impl StreamLogRecord {
             status_code: self.base.status_code,
             latency_ms: self.base.latency_ms,
             fallback_used: self.base.fallback_used,
+            is_streaming: self.base.is_streaming,
+            attempt_count: self.base.attempt_count,
+            routing_outcome: if interrupted {
+                "stream_interrupted"
+            } else {
+                self.base.routing_outcome
+            },
             error_code: code,
             error_message: code,
             usage,
@@ -730,19 +817,30 @@ impl StreamLogRecord {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct LogContext {
+    pub(crate) pool: PgPool,
+    pub(crate) trace_id: Uuid,
+    pub(crate) is_streaming: bool,
+}
+
 pub(crate) struct LogBase {
     pool: PgPool,
+    trace_id: Uuid,
     virtual_key_id: Option<Uuid>,
     model_id: Option<Uuid>,
     model_name: Option<String>,
     status_code: StatusCode,
     latency_ms: i32,
     fallback_used: bool,
+    is_streaming: bool,
+    attempt_count: i32,
+    routing_outcome: &'static str,
 }
 
 impl LogBase {
     pub(crate) fn new(
-        pool: PgPool,
+        context: LogContext,
         virtual_key_id: Option<Uuid>,
         model_id: Option<Uuid>,
         model_name: Option<String>,
@@ -751,21 +849,43 @@ impl LogBase {
         fallback_used: bool,
     ) -> Self {
         Self {
-            pool,
+            pool: context.pool,
+            trace_id: context.trace_id,
             virtual_key_id,
             model_id,
             model_name,
             status_code,
             latency_ms: latency.as_millis().min(i32::MAX as u128) as i32,
             fallback_used,
+            is_streaming: context.is_streaming,
+            attempt_count: 0,
+            routing_outcome: "not_routed",
         }
+    }
+
+    pub(crate) fn with_routing(
+        mut self,
+        attempt_count: i32,
+        routing_outcome: &'static str,
+    ) -> Self {
+        self.attempt_count = attempt_count;
+        self.routing_outcome = routing_outcome;
+        self
     }
 }
 
 impl LogRecord {
-    pub(crate) fn success(base: LogBase, deployment: &RouteDeployment, body: &Value) -> Self {
+    pub(crate) fn success(
+        base: LogBase,
+        attempt_count: i32,
+        routing_outcome: &'static str,
+        deployment: &RouteDeployment,
+        body: &Value,
+    ) -> Self {
+        let base = base.with_routing(attempt_count, routing_outcome);
         Self {
             pool: base.pool,
+            trace_id: base.trace_id,
             virtual_key_id: base.virtual_key_id,
             model_id: base.model_id,
             model_name: base.model_name,
@@ -774,6 +894,9 @@ impl LogRecord {
             status_code: base.status_code,
             latency_ms: base.latency_ms,
             fallback_used: base.fallback_used,
+            is_streaming: base.is_streaming,
+            attempt_count: base.attempt_count,
+            routing_outcome: base.routing_outcome,
             error_code: None,
             error_message: None,
             usage: Usage::from_body(body),
@@ -783,6 +906,7 @@ impl LogRecord {
     fn failure(base: LogBase, deployment: Option<&RouteDeployment>, code: &'static str) -> Self {
         Self {
             pool: base.pool,
+            trace_id: base.trace_id,
             virtual_key_id: base.virtual_key_id,
             model_id: base.model_id,
             model_name: base.model_name,
@@ -791,6 +915,9 @@ impl LogRecord {
             status_code: base.status_code,
             latency_ms: base.latency_ms,
             fallback_used: base.fallback_used,
+            is_streaming: base.is_streaming,
+            attempt_count: base.attempt_count,
+            routing_outcome: base.routing_outcome,
             error_code: Some(code),
             error_message: Some(code),
             usage: Usage::default(),
@@ -801,14 +928,15 @@ impl LogRecord {
         sqlx::query(
             r#"
             insert into request_logs (
-                id, virtual_key_id, model_id, model_name, provider_id, model_deployment_id,
-                status_code, latency_ms, fallback_used, error_code, error_message,
-                prompt_tokens, completion_tokens, total_tokens
+                id, trace_id, virtual_key_id, model_id, model_name, provider_id, model_deployment_id,
+                status_code, latency_ms, fallback_used, is_streaming, attempt_count, routing_outcome,
+                error_code, error_message, prompt_tokens, completion_tokens, total_tokens
             )
-            values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
             "#,
         )
         .bind(Uuid::now_v7())
+        .bind(self.trace_id)
         .bind(self.virtual_key_id)
         .bind(self.model_id)
         .bind(self.model_name)
@@ -817,6 +945,9 @@ impl LogRecord {
         .bind(self.status_code.as_u16() as i32)
         .bind(self.latency_ms)
         .bind(self.fallback_used)
+        .bind(self.is_streaming)
+        .bind(self.attempt_count)
+        .bind(self.routing_outcome)
         .bind(self.error_code)
         .bind(self.error_message)
         .bind(self.usage.prompt_tokens)
@@ -911,6 +1042,7 @@ pub(crate) struct ProxyError {
     kind: &'static str,
     pub(crate) code: &'static str,
     pub(crate) fallbackable: bool,
+    trace_id: Option<Uuid>,
 }
 
 impl ProxyError {
@@ -956,6 +1088,11 @@ impl ProxyError {
         self.upstream_status.unwrap_or(self.status)
     }
 
+    pub(crate) fn with_trace_id(mut self, trace_id: Uuid) -> Self {
+        self.trace_id = Some(trace_id);
+        self
+    }
+
     fn new(status: StatusCode, kind: &'static str, code: &'static str) -> Self {
         Self {
             status,
@@ -963,6 +1100,7 @@ impl ProxyError {
             kind,
             code,
             fallbackable: false,
+            trace_id: None,
         }
     }
 }
@@ -976,11 +1114,15 @@ impl From<sqlx::Error> for ProxyError {
 
 impl IntoResponse for ProxyError {
     fn into_response(self) -> Response {
-        (
+        let mut response = (
             self.status,
             Json(error_body_with_kind(self.kind, self.code)),
         )
-            .into_response()
+            .into_response();
+        if let Some(trace_id) = self.trace_id {
+            response = with_trace_header(response, trace_id);
+        }
+        response
     }
 }
 
@@ -1150,6 +1292,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+        let trace_id =
+            Uuid::parse_str(response.headers()[TRACE_ID_HEADER].to_str().unwrap()).unwrap();
         let body = json_body(response).await;
         assert_eq!(body["id"], "chatcmpl-test");
 
@@ -1157,6 +1301,10 @@ mod tests {
         assert_eq!(log.0, 200);
         assert_eq!(log.1, Some(8));
         assert!(!log.2);
+        assert_eq!(log.3, trace_id);
+        assert!(!log.4);
+        assert_eq!(log.5, 1);
+        assert_eq!(log.6, "primary_success");
     }
 
     #[tokio::test]
@@ -1189,7 +1337,10 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(json_body(response).await["id"], "chatcmpl-fallback");
-        assert!(latest_log(&pool).await.2);
+        let log = latest_log(&pool).await;
+        assert!(log.2);
+        assert_eq!(log.5, 2);
+        assert_eq!(log.6, "fallback_success");
     }
 
     #[tokio::test]
@@ -1227,6 +1378,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let trace_id =
+            Uuid::parse_str(response.headers()[TRACE_ID_HEADER].to_str().unwrap()).unwrap();
         assert_eq!(
             json_body(response).await["error"]["code"],
             "provider_unavailable"
@@ -1234,6 +1387,9 @@ mod tests {
         let log = latest_log(&pool).await;
         assert_eq!(log.0, 429);
         assert!(log.2);
+        assert_eq!(log.3, trace_id);
+        assert_eq!(log.5, 2);
+        assert_eq!(log.6, "all_attempts_failed");
     }
 
     #[tokio::test]
@@ -1265,7 +1421,10 @@ mod tests {
             json_body(response).await["error"]["code"],
             "provider_api_key_missing"
         );
-        assert!(!latest_log(&pool).await.2);
+        let log = latest_log(&pool).await;
+        assert!(!log.2);
+        assert_eq!(log.5, 0);
+        assert_eq!(log.6, "not_routed");
     }
 
     #[tokio::test]
@@ -1317,6 +1476,8 @@ mod tests {
             response.headers().get("content-type").unwrap(),
             "text/event-stream"
         );
+        let trace_id =
+            Uuid::parse_str(response.headers()[TRACE_ID_HEADER].to_str().unwrap()).unwrap();
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
@@ -1324,7 +1485,12 @@ mod tests {
             std::str::from_utf8(&body).unwrap(),
             "data: one\n\ndata: [DONE]\n\n"
         );
-        assert_eq!(latest_log(&pool).await.0, 200);
+        let log = latest_log(&pool).await;
+        assert_eq!(log.0, 200);
+        assert_eq!(log.3, trace_id);
+        assert!(log.4);
+        assert_eq!(log.5, 1);
+        assert_eq!(log.6, "primary_success");
     }
 
     #[tokio::test]
@@ -1364,7 +1530,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::str::from_utf8(&body).unwrap(), "data: fallback\n\n");
-        assert!(latest_log(&pool).await.2);
+        let log = latest_log(&pool).await;
+        assert!(log.2);
+        assert!(log.4);
+        assert_eq!(log.5, 2);
+        assert_eq!(log.6, "fallback_success");
     }
 
     #[tokio::test]
@@ -1403,7 +1573,50 @@ mod tests {
             std::str::from_utf8(&body).unwrap(),
             "data: fallback-after-error\n\n"
         );
-        assert!(latest_log(&pool).await.2);
+        let log = latest_log(&pool).await;
+        assert!(log.2);
+        assert!(log.4);
+        assert_eq!(log.5, 2);
+        assert_eq!(log.6, "fallback_success");
+    }
+
+    #[tokio::test]
+    async fn records_stream_interruption_after_first_chunk() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed streaming interruption test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = streaming_interrupted_upstream().await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+
+        let response = router(pool.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", format!("Bearer {}", fixture.plaintext_key))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-4o-mini","messages":[],"stream":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(std::str::from_utf8(&body).unwrap(), "data: first\n\n");
+        let log = latest_log(&pool).await;
+        assert!(!log.2);
+        assert!(log.4);
+        assert_eq!(log.5, 1);
+        assert_eq!(log.6, "stream_interrupted");
+        assert_eq!(log.7.as_deref(), Some("stream_interrupted"));
     }
 
     #[tokio::test]
@@ -1743,6 +1956,30 @@ mod tests {
         format!("http://{addr}")
     }
 
+    async fn streaming_interrupted_upstream() -> String {
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| async move {
+                assert_eq!(body["model"], "upstream-gpt");
+                let stream = async_stream::stream! {
+                    yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: first\n\n"));
+                    yield Err::<Bytes, std::io::Error>(std::io::Error::other("stream interrupted"));
+                };
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(stream),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
     async fn seed_route(pool: &PgPool, upstream: &str, priority: i32) -> Fixture {
         let model_id = Uuid::now_v7();
         let provider_id = Uuid::now_v7();
@@ -1898,10 +2135,39 @@ mod tests {
             .unwrap();
     }
 
-    async fn latest_log(pool: &PgPool) -> (i32, Option<i32>, bool) {
+    async fn latest_log(
+        pool: &PgPool,
+    ) -> (
+        i32,
+        Option<i32>,
+        bool,
+        Uuid,
+        bool,
+        i32,
+        String,
+        Option<String>,
+    ) {
         for _ in 0..20 {
-            if let Some(row) = sqlx::query_as::<_, (i32, Option<i32>, bool)>(
-                "select status_code, total_tokens, fallback_used from request_logs order by created_at desc limit 1",
+            if let Some(row) = sqlx::query_as::<
+                _,
+                (
+                    i32,
+                    Option<i32>,
+                    bool,
+                    Uuid,
+                    bool,
+                    i32,
+                    String,
+                    Option<String>,
+                ),
+            >(
+                r#"
+                select
+                    status_code, total_tokens, fallback_used, trace_id,
+                    is_streaming, attempt_count, routing_outcome, error_code
+                from request_logs
+                order by created_at desc limit 1
+                "#,
             )
             .fetch_optional(pool)
             .await
