@@ -36,6 +36,10 @@ pub fn router(token: String, pool: PgPool) -> Router {
         .route("/admin", get(console))
         .route("/admin/api/session", get(session))
         .route("/admin/api/request-logs", get(list_request_logs))
+        .route(
+            "/admin/api/request-logs/by-trace/{trace_id}",
+            get(get_request_log_by_trace),
+        )
         .route("/admin/api/dashboard", get(dashboard))
         .route("/admin/api/metrics", get(metrics))
         .route(
@@ -212,9 +216,10 @@ async fn list_request_logs(
     let mut rows_query = QueryBuilder::<Postgres>::new(
         r#"
         select
-            l.id, l.virtual_key_id, l.model_id, l.model_name,
+            l.id, l.trace_id, l.virtual_key_id, l.model_id, l.model_name,
             l.provider_id, p.name as provider_name, l.status_code, l.latency_ms,
-            l.fallback_used, l.error_code, l.error_message,
+            l.fallback_used, l.is_streaming, l.attempt_count, l.routing_outcome,
+            l.error_code, l.error_message,
             l.prompt_tokens, l.completion_tokens, l.total_tokens, l.created_at
         from request_logs l
         left join providers p on p.id = l.provider_id
@@ -235,6 +240,35 @@ async fn list_request_logs(
         offset: filters.offset,
         total,
     }))
+}
+
+async fn get_request_log_by_trace(
+    State(state): State<AdminState>,
+    Path(trace_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<RequestLog>, AdminError> {
+    authorize(&state, &headers)?;
+    let trace_id = Uuid::parse_str(&trace_id).map_err(|_| AdminError::InvalidInput)?;
+
+    let row = sqlx::query_as(
+        r#"
+        select
+            l.id, l.trace_id, l.virtual_key_id, l.model_id, l.model_name,
+            l.provider_id, p.name as provider_name, l.status_code, l.latency_ms,
+            l.fallback_used, l.is_streaming, l.attempt_count, l.routing_outcome,
+            l.error_code, l.error_message,
+            l.prompt_tokens, l.completion_tokens, l.total_tokens, l.created_at
+        from request_logs l
+        left join providers p on p.id = l.provider_id
+        where l.trace_id = $1
+        "#,
+    )
+    .bind(trace_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or(AdminError::NotFound)?;
+
+    Ok(Json(row))
 }
 
 fn append_request_log_filters(query: &mut QueryBuilder<'_, Postgres>, filters: &RequestLogFilters) {
@@ -942,6 +976,7 @@ pub(crate) struct VirtualKey {
 #[derive(Debug, Serialize, sqlx::FromRow)]
 struct RequestLog {
     id: Uuid,
+    trace_id: Uuid,
     virtual_key_id: Option<Uuid>,
     model_id: Option<Uuid>,
     model_name: Option<String>,
@@ -950,6 +985,9 @@ struct RequestLog {
     status_code: i32,
     latency_ms: i32,
     fallback_used: bool,
+    is_streaming: bool,
+    attempt_count: i32,
+    routing_outcome: String,
     error_code: Option<String>,
     error_message: Option<String>,
     prompt_tokens: Option<i32>,
@@ -1747,6 +1785,28 @@ mod tests {
         );
         assert_eq!(page["data"][0]["model_id"], model_id.to_string());
         assert_eq!(page["data"][0]["provider_id"], provider_id.to_string());
+        let trace_id = page["data"][0]["trace_id"].as_str().unwrap();
+        Uuid::parse_str(trace_id).unwrap();
+        assert_eq!(page["data"][0]["is_streaming"], false);
+        assert_eq!(page["data"][0]["attempt_count"], 1);
+        assert_eq!(page["data"][0]["routing_outcome"], "primary_success");
+
+        let trace_log = get_json(
+            app.clone(),
+            &format!("/admin/api/request-logs/by-trace/{trace_id}"),
+        )
+        .await;
+        assert_eq!(trace_log["id"], middle.to_string());
+        assert_eq!(trace_log["trace_id"], trace_id);
+        assert_eq!(trace_log["provider_name"], "pagination-provider");
+        assert_eq!(
+            get_status(
+                app.clone(),
+                &format!("/admin/api/request-logs/by-trace/{}", Uuid::now_v7())
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
 
         let empty_page = get_json(app, "/admin/api/request-logs?limit=50&offset=99").await;
         assert_eq!(empty_page["total"], 3);
@@ -1854,6 +1914,14 @@ mod tests {
     async fn request_logs_reject_invalid_query_parameters_before_database_access() {
         assert_eq!(
             get_status(test_router(), "/admin/api/request-logs?limit=201").await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn request_log_trace_lookup_rejects_invalid_uuid_before_database_access() {
+        assert_eq!(
+            get_status(test_router(), "/admin/api/request-logs/by-trace/not-a-uuid").await,
             StatusCode::BAD_REQUEST
         );
     }
