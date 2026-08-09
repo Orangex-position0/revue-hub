@@ -24,6 +24,10 @@ _Avoid_: member, operator, admin
 The shared management credential used to protect MVP admin APIs and the admin console. It is not a user account and does not create per-user audit.
 _Avoid_: password, session, login
 
+**Admin Session**:
+A server-side browser management session created after a valid admin token sign-in. It is stored through an opaque `HttpOnly` cookie, backed by PostgreSQL, and proves that the browser has passed shared admin token verification, but it is not a user identity, operator account, or RBAC principal.
+_Avoid_: user session, login session, account session
+
 **Admin Console**:
 The management surface for operating core gateway resources. In the MVP it can read and write models, model deployments, virtual keys, and request logs, but does not manage team membership or user accounts.
 _Avoid_: dashboard, back office, control panel

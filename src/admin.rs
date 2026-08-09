@@ -8,15 +8,19 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, patch, post},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::{Duration as TimeDuration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
+
+const ADMIN_SESSION_COOKIE: &str = "revue_hub_admin_session";
+const ADMIN_CSRF_HEADER: &str = "x-csrf-token";
+const ADMIN_SESSION_TTL: TimeDuration = TimeDuration::hours(12);
 
 #[derive(Clone)]
 struct AdminState {
@@ -39,7 +43,10 @@ pub fn router(token: String, pool: PgPool) -> Router {
 
     Router::new()
         .route("/admin", get(console))
-        .route("/admin/api/session", get(session))
+        .route(
+            "/admin/api/session",
+            get(session_status).post(sign_in).delete(sign_out),
+        )
         .route("/admin/api/request-logs", get(list_request_logs))
         .route(
             "/admin/api/request-logs/by-trace/{trace_id}",
@@ -136,12 +143,14 @@ async fn console() -> Html<&'static str> {
     </section>
     <pre id="dashboard"></pre>
     <pre id="logs"></pre>
+    <button id="sign-out" type="button">Sign out</button>
   </main>
   <script>
-    let adminToken = "";
-    const headers = () => ({ "Authorization": `Bearer ${adminToken}`, "Content-Type": "application/json" });
+    let csrfToken = "";
+    const readHeaders = () => ({});
+    const writeHeaders = () => ({ "Content-Type": "application/json", "X-CSRF-Token": csrfToken });
     const get = async (url, target) => {
-      const response = await fetch(url, { headers: headers() });
+      const response = await fetch(url, { headers: readHeaders() });
       document.getElementById(target).textContent = JSON.stringify(await response.json(), null, 2);
     };
     const refresh = async () => {
@@ -153,15 +162,17 @@ async fn console() -> Html<&'static str> {
       await get("/admin/api/request-logs", "logs");
     };
     document.getElementById("connect").addEventListener("click", async () => {
-      adminToken = document.getElementById("token").value;
       const response = await fetch("/admin/api/session", {
-        headers: { "Authorization": `Bearer ${adminToken}` }
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ admin_token: document.getElementById("token").value })
       });
+      if (response.ok) csrfToken = (await response.json()).csrf_token;
       document.getElementById("status").textContent = response.ok ? "Connected" : "Rejected";
       if (response.ok) await refresh();
     });
     document.getElementById("create-provider").addEventListener("click", async () => {
-      await fetch("/admin/api/providers", { method: "POST", headers: headers(), body: JSON.stringify({
+      await fetch("/admin/api/providers", { method: "POST", headers: writeHeaders(), body: JSON.stringify({
         name: document.getElementById("provider-name").value,
         base_url: document.getElementById("provider-url").value,
         api_key_env_var: document.getElementById("provider-env").value
@@ -169,13 +180,13 @@ async fn console() -> Html<&'static str> {
       await refresh();
     });
     document.getElementById("create-model").addEventListener("click", async () => {
-      await fetch("/admin/api/models", { method: "POST", headers: headers(), body: JSON.stringify({
+      await fetch("/admin/api/models", { method: "POST", headers: writeHeaders(), body: JSON.stringify({
         name: document.getElementById("model-name").value
       })});
       await refresh();
     });
     document.getElementById("create-deployment").addEventListener("click", async () => {
-      await fetch("/admin/api/model-deployments", { method: "POST", headers: headers(), body: JSON.stringify({
+      await fetch("/admin/api/model-deployments", { method: "POST", headers: writeHeaders(), body: JSON.stringify({
         model_id: document.getElementById("deployment-model").value,
         provider_id: document.getElementById("deployment-provider").value,
         upstream_model_name: document.getElementById("deployment-upstream").value,
@@ -187,7 +198,7 @@ async fn console() -> Html<&'static str> {
       const budget = document.getElementById("key-budget").value;
       const tpm = document.getElementById("key-tpm").value;
       const expires = document.getElementById("key-expires").value;
-      await fetch("/admin/api/virtual-keys", { method: "POST", headers: headers(), body: JSON.stringify({
+      await fetch("/admin/api/virtual-keys", { method: "POST", headers: writeHeaders(), body: JSON.stringify({
         name: document.getElementById("key-name").value,
         key_kind: document.getElementById("key-kind").value,
         budget_tokens: budget ? Number(budget) : null,
@@ -198,18 +209,84 @@ async fn console() -> Html<&'static str> {
       })});
       await refresh();
     });
+    document.getElementById("sign-out").addEventListener("click", async () => {
+      await fetch("/admin/api/session", { method: "DELETE", headers: { "X-CSRF-Token": csrfToken } });
+      csrfToken = "";
+      document.getElementById("status").textContent = "Signed out";
+    });
   </script>
 </body>
 </html>"#,
     )
 }
 
-async fn session(
+async fn sign_in(
     State(state): State<AdminState>,
     headers: HeaderMap,
-) -> Result<Json<AdminStatusResponse>, AdminError> {
-    authorize(&state, &headers)?;
-    Ok(Json(AdminStatusResponse { status: "ok" }))
+    body: Bytes,
+) -> Result<impl IntoResponse, AdminError> {
+    require_rate_limit(&state)?;
+    let token = sign_in_token(&headers, &body)?;
+    require_admin_token(&token, &state.token)?;
+
+    let session_token = new_secret_token();
+    let csrf_token = new_secret_token();
+    let expires_at = OffsetDateTime::now_utc() + ADMIN_SESSION_TTL;
+    sqlx::query(
+        r#"
+        insert into admin_sessions (id, session_hash, csrf_hash, expires_at)
+        values ($1, $2, $3, $4)
+        "#,
+    )
+    .bind(Uuid::now_v7())
+    .bind(secret_hash(&session_token))
+    .bind(secret_hash(&csrf_token))
+    .bind(expires_at)
+    .execute(&state.pool)
+    .await?;
+
+    let cookie = session_cookie_header(&headers, &session_token, Some(ADMIN_SESSION_TTL));
+    Ok((
+        StatusCode::CREATED,
+        [(header::SET_COOKIE, cookie)],
+        Json(AdminSessionResponse {
+            status: "ok",
+            csrf_token: Some(csrf_token),
+            expires_at,
+        }),
+    ))
+}
+
+async fn session_status(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<AdminSessionResponse>, AdminError> {
+    let session = authorize_read(&state, &headers).await?;
+    Ok(Json(AdminSessionResponse {
+        status: "ok",
+        csrf_token: None,
+        expires_at: session.expires_at,
+    }))
+}
+
+async fn sign_out(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, AdminError> {
+    let session = authorize_write(&state, &headers).await?;
+    sqlx::query("update admin_sessions set revoked_at = now() where id = $1")
+        .bind(session.id)
+        .execute(&state.pool)
+        .await?;
+
+    Ok((
+        StatusCode::OK,
+        [(
+            header::SET_COOKIE,
+            session_cookie_header(&headers, "", Some(TimeDuration::seconds(0))),
+        )],
+        Json(AdminStatusResponse { status: "ok" }),
+    ))
 }
 
 async fn list_request_logs(
@@ -217,7 +294,7 @@ async fn list_request_logs(
     Query(query): Query<RequestLogQuery>,
     headers: HeaderMap,
 ) -> Result<Json<RequestLogPage>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_read(&state, &headers).await?;
     let filters = RequestLogFilters::try_from(query)?;
 
     let mut count_query =
@@ -259,7 +336,7 @@ async fn get_request_log_by_trace(
     Path(trace_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<RequestLog>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_read(&state, &headers).await?;
     let trace_id = Uuid::parse_str(&trace_id).map_err(|_| AdminError::InvalidInput)?;
 
     let row = sqlx::query_as(
@@ -349,7 +426,7 @@ async fn dashboard(
     State(state): State<AdminState>,
     headers: HeaderMap,
 ) -> Result<Json<Dashboard>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_read(&state, &headers).await?;
     Ok(Json(fetch_dashboard(&state.pool).await?))
 }
 
@@ -357,7 +434,7 @@ async fn metrics(
     State(state): State<AdminState>,
     headers: HeaderMap,
 ) -> Result<(StatusCode, [(&'static str, &'static str); 1], String), AdminError> {
-    authorize(&state, &headers)?;
+    authorize_read(&state, &headers).await?;
     let dashboard = fetch_dashboard(&state.pool).await?;
 
     Ok((
@@ -404,7 +481,7 @@ async fn list_providers(
     State(state): State<AdminState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<Provider>>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_read(&state, &headers).await?;
 
     let rows = sqlx::query_as(
         r#"
@@ -426,7 +503,7 @@ async fn create_provider(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Provider>), AdminError> {
-    authorize(&state, &headers)?;
+    authorize_write(&state, &headers).await?;
     let request: CreateProviderRequest = parse_json(&body)?;
     let row = crate::usecases::admin::create_provider(&state.pool, request).await?;
     Ok((StatusCode::CREATED, Json(row)))
@@ -438,7 +515,7 @@ async fn update_provider(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Provider>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_write(&state, &headers).await?;
     let request: UpdateProviderRequest = parse_json(&body)?;
     let row = crate::usecases::admin::update_provider(&state.pool, id, request).await?;
     Ok(Json(row))
@@ -449,7 +526,7 @@ async fn disable_provider(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<Provider>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_write(&state, &headers).await?;
     let row = crate::usecases::admin::disable_provider(&state.pool, id).await?;
     Ok(Json(row))
 }
@@ -459,7 +536,7 @@ async fn test_provider(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Provider>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_write(&state, &headers).await?;
     let id = Uuid::parse_str(&id).map_err(|_| AdminError::InvalidInput)?;
     let row = crate::usecases::admin::test_provider_connectivity(
         &state.pool,
@@ -475,7 +552,7 @@ async fn list_models(
     State(state): State<AdminState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<Model>>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_read(&state, &headers).await?;
 
     let rows = sqlx::query_as(
         r#"
@@ -495,7 +572,7 @@ async fn create_model(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Model>), AdminError> {
-    authorize(&state, &headers)?;
+    authorize_write(&state, &headers).await?;
     let request: CreateModelRequest = parse_json(&body)?;
     let row = crate::usecases::admin::create_model(&state.pool, request).await?;
     Ok((StatusCode::CREATED, Json(row)))
@@ -507,7 +584,7 @@ async fn update_model(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Model>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_write(&state, &headers).await?;
     let request: UpdateModelRequest = parse_json(&body)?;
     let row = crate::usecases::admin::update_model(&state.pool, id, request).await?;
     Ok(Json(row))
@@ -518,7 +595,7 @@ async fn disable_model(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<Model>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_write(&state, &headers).await?;
     let row = crate::usecases::admin::disable_model(&state.pool, id).await?;
     Ok(Json(row))
 }
@@ -527,7 +604,7 @@ async fn list_deployments(
     State(state): State<AdminState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ModelDeployment>>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_read(&state, &headers).await?;
 
     let rows = sqlx::query_as(
         r#"
@@ -547,7 +624,7 @@ async fn create_deployment(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<ModelDeployment>), AdminError> {
-    authorize(&state, &headers)?;
+    authorize_write(&state, &headers).await?;
     let request: CreateDeploymentRequest = parse_json(&body)?;
     let row = crate::usecases::admin::create_deployment(&state.pool, request).await?;
     Ok((StatusCode::CREATED, Json(row)))
@@ -559,7 +636,7 @@ async fn update_deployment(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<ModelDeployment>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_write(&state, &headers).await?;
     let request: UpdateDeploymentRequest = parse_json(&body)?;
     let row = crate::usecases::admin::update_deployment(&state.pool, id, request).await?;
     Ok(Json(row))
@@ -570,7 +647,7 @@ async fn disable_deployment(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<ModelDeployment>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_write(&state, &headers).await?;
     let row = crate::usecases::admin::disable_deployment(&state.pool, id).await?;
     Ok(Json(row))
 }
@@ -579,7 +656,7 @@ async fn list_virtual_keys(
     State(state): State<AdminState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<VirtualKey>>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_read(&state, &headers).await?;
 
     let rows = sqlx::query_as(
         r#"
@@ -609,7 +686,7 @@ async fn create_virtual_key(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<VirtualKeySecretResponse>), AdminError> {
-    authorize(&state, &headers)?;
+    authorize_write(&state, &headers).await?;
     let request: CreateVirtualKeyRequest = parse_json(&body)?;
     let row = crate::usecases::admin::create_virtual_key(&state.pool, request).await?;
     Ok((StatusCode::CREATED, Json(row)))
@@ -620,7 +697,7 @@ async fn revoke_virtual_key(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<VirtualKey>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_write(&state, &headers).await?;
     let row = crate::usecases::admin::revoke_virtual_key(&state.pool, id).await?;
     Ok(Json(row))
 }
@@ -630,7 +707,7 @@ async fn regenerate_virtual_key(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<VirtualKeySecretResponse>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_write(&state, &headers).await?;
     let row = crate::usecases::admin::regenerate_virtual_key(&state.pool, id).await?;
     Ok(Json(row))
 }
@@ -641,32 +718,125 @@ async fn configure_virtual_key_model_access(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<VirtualKeyAccessResponse>, AdminError> {
-    authorize(&state, &headers)?;
+    authorize_write(&state, &headers).await?;
     let request: ModelAccessRequest = parse_json(&body)?;
     let row = crate::usecases::admin::configure_virtual_key_model_access(&state.pool, id, request)
         .await?;
     Ok(Json(row))
 }
 
-fn authorize(state: &AdminState, headers: &HeaderMap) -> Result<(), AdminError> {
+async fn authorize_read(
+    state: &AdminState,
+    headers: &HeaderMap,
+) -> Result<AuthenticatedAdminSession, AdminError> {
     require_rate_limit(state)?;
-    require_token(headers, &state.token)
+    let session_token = session_cookie_value(headers).ok_or(AdminError::Unauthorized)?;
+    let session_hash = secret_hash(session_token);
+    let now = OffsetDateTime::now_utc();
+    let session: AuthenticatedAdminSession = sqlx::query_as(
+        r#"
+        update admin_sessions
+        set last_seen_at = now()
+        where session_hash = $1
+          and revoked_at is null
+          and expires_at > $2
+        returning id, csrf_hash, expires_at
+        "#,
+    )
+    .bind(session_hash)
+    .bind(now)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or(AdminError::Unauthorized)?;
+
+    Ok(session)
 }
 
-fn require_token(headers: &HeaderMap, expected: &str) -> Result<(), AdminError> {
-    let Some(actual) = headers
-        .get("authorization")
+async fn authorize_write(
+    state: &AdminState,
+    headers: &HeaderMap,
+) -> Result<AuthenticatedAdminSession, AdminError> {
+    let session = authorize_read(state, headers).await?;
+    let csrf_token = headers
+        .get(ADMIN_CSRF_HEADER)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-    else {
-        return Err(AdminError::Unauthorized);
-    };
+        .ok_or(AdminError::Unauthorized)?;
 
+    if constant_time_eq(
+        secret_hash(csrf_token).as_bytes(),
+        session.csrf_hash.as_bytes(),
+    ) {
+        Ok(session)
+    } else {
+        Err(AdminError::Unauthorized)
+    }
+}
+
+fn require_admin_token(actual: &str, expected: &str) -> Result<(), AdminError> {
     if constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
         Ok(())
     } else {
         Err(AdminError::Unauthorized)
     }
+}
+
+fn sign_in_token(headers: &HeaderMap, body: &Bytes) -> Result<String, AdminError> {
+    if !body.is_empty() {
+        let request: AdminSignInRequest = parse_json(body)?;
+        return Ok(request.admin_token);
+    }
+
+    headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(ToOwned::to_owned)
+        .ok_or(AdminError::Unauthorized)
+}
+
+fn session_cookie_value(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            (name == ADMIN_SESSION_COOKIE).then_some(value)
+        })
+}
+
+fn session_cookie_header(
+    headers: &HeaderMap,
+    value: &str,
+    max_age: Option<TimeDuration>,
+) -> String {
+    let mut cookie = format!(
+        "{}={}; HttpOnly; SameSite=Strict; Path=/admin",
+        ADMIN_SESSION_COOKIE, value
+    );
+    if let Some(max_age) = max_age {
+        cookie.push_str(&format!("; Max-Age={}", max_age.whole_seconds()));
+    }
+    if request_is_secure(headers) {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+fn request_is_secure(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("https"))
+}
+
+fn new_secret_token() -> String {
+    format!("{}.{}", Uuid::new_v4(), Uuid::new_v4())
+}
+
+fn secret_hash(value: &str) -> String {
+    format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 
 fn require_rate_limit(state: &AdminState) -> Result<(), AdminError> {
@@ -948,6 +1118,28 @@ fn db_code_is(error: &sqlx::Error, codes: &[&str]) -> bool {
 #[derive(Serialize)]
 struct AdminStatusResponse {
     status: &'static str,
+}
+
+#[derive(Serialize)]
+struct AdminSessionResponse {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    csrf_token: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    expires_at: OffsetDateTime,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminSignInRequest {
+    admin_token: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct AuthenticatedAdminSession {
+    id: Uuid,
+    csrf_hash: String,
+    expires_at: OffsetDateTime,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -1297,9 +1489,11 @@ mod tests {
 
     #[tokio::test]
     async fn admin_api_rejects_missing_token() {
-        let response = test_router()
+        let app = test_router();
+        let response = app
             .oneshot(
                 Request::builder()
+                    .method("POST")
                     .uri("/admin/api/session")
                     .body(Body::empty())
                     .unwrap(),
@@ -1312,12 +1506,14 @@ mod tests {
 
     #[tokio::test]
     async fn admin_api_rejects_invalid_token() {
-        let response = test_router()
+        let app = test_router();
+        let response = app
             .oneshot(
                 Request::builder()
+                    .method("POST")
                     .uri("/admin/api/session")
-                    .header("authorization", "Bearer wrong-token")
-                    .body(Body::empty())
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"admin_token":"wrong-token"}"#))
                     .unwrap(),
             )
             .await
@@ -1328,11 +1524,61 @@ mod tests {
 
     #[tokio::test]
     async fn admin_api_accepts_valid_token() {
-        let response = test_router()
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed admin sign-in test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool);
+        let (cookie, csrf_token) = sign_in(app).await;
+
+        assert!(cookie.contains(ADMIN_SESSION_COOKIE));
+        assert!(csrf_token.len() >= 32);
+    }
+
+    #[tokio::test]
+    async fn admin_session_sign_in_sets_cookie_and_allows_cookie_reads() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed admin session test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool);
+
+        let sign_in = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"admin_token":"test-admin-token"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(sign_in.status(), StatusCode::CREATED);
+        let cookie = session_cookie(&sign_in);
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Strict"));
+        assert!(cookie.contains("Path=/admin"));
+
+        let body = axum::body::to_bytes(sign_in.into_body(), 4096)
+            .await
+            .unwrap();
+        let created: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(created["status"], "ok");
+        assert!(created["csrf_token"].as_str().unwrap().len() >= 32);
+        assert!(created["expires_at"].is_string());
+
+        let response = app
             .oneshot(
                 Request::builder()
                     .uri("/admin/api/session")
-                    .header("authorization", "Bearer test-admin-token")
+                    .header("cookie", cookie_pair(&cookie))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1340,6 +1586,140 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn admin_api_requires_session_cookie_after_sign_in() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed admin session test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/providers")
+                    .header("authorization", "Bearer test-admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn admin_api_requires_csrf_for_session_cookie_writes() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!("skipping postgres-backed admin csrf test; set REVUE_HUB_TEST_DATABASE_URL");
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool);
+        let (cookie, _csrf_token) = sign_in(app.clone()).await;
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/providers")
+                    .header("cookie", cookie_pair(&cookie))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"name":"openai-test","base_url":"https://api.openai.com/v1","api_key_env_var":"OPENAI_API_KEY"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn admin_session_sign_out_invalidates_cookie() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed admin sign-out test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool);
+        let (cookie, csrf_token) = sign_in(app.clone()).await;
+
+        let sign_out = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/admin/api/session")
+                    .header("cookie", cookie_pair(&cookie))
+                    .header("x-csrf-token", csrf_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(sign_out.status(), StatusCode::OK);
+        assert!(session_cookie(&sign_out).contains("Max-Age=0"));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/session")
+                    .header("cookie", cookie_pair(&cookie))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn admin_session_rejects_expired_cookie() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed admin expiration test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool.clone());
+        let session_token = new_secret_token();
+        sqlx::query(
+            r#"
+            insert into admin_sessions (id, session_hash, csrf_hash, expires_at)
+            values ($1, $2, $3, $4)
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(secret_hash(&session_token))
+        .bind(secret_hash("csrf"))
+        .bind(OffsetDateTime::now_utc() - TimeDuration::seconds(1))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/session")
+                    .header(
+                        "cookie",
+                        format!("{}={}", ADMIN_SESSION_COOKIE, session_token),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -1360,6 +1740,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_connectivity_test_rejects_invalid_provider_id_after_authentication() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed provider id validation test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool);
+        let (cookie, csrf_token) = sign_in(app.clone()).await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/providers/not-a-uuid/test")
+                    .header("cookie", cookie_pair(&cookie))
+                    .header("x-csrf-token", csrf_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn provider_connectivity_test_authenticates_before_validating_id() {
         let response = test_router()
             .oneshot(
@@ -1373,23 +1779,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn provider_connectivity_test_rejects_invalid_provider_id() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/admin/api/providers/not-a-uuid/test")
-                    .header("authorization", "Bearer test-admin-token")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1411,12 +1800,21 @@ mod tests {
 
     #[tokio::test]
     async fn admin_api_rejects_invalid_input() {
-        let response = test_router()
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed admin invalid input test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool);
+        let (cookie, csrf_token) = sign_in(app.clone()).await;
+        let response = app
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/admin/api/providers")
-                    .header("authorization", "Bearer test-admin-token")
+                    .header("cookie", cookie_pair(&cookie))
+                    .header("x-csrf-token", csrf_token)
                     .header("content-type", "application/json")
                     .body(Body::from(
                         r#"{"name":"","base_url":"","api_key_env_var":"raw-key"}"#,
@@ -1439,21 +1837,19 @@ mod tests {
                 .oneshot(
                     Request::builder()
                         .uri("/admin/api/session")
-                        .header("authorization", "Bearer test-admin-token")
                         .body(Body::empty())
                         .unwrap(),
                 )
                 .await
                 .unwrap();
 
-            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         }
 
         let response = app
             .oneshot(
                 Request::builder()
                     .uri("/admin/api/session")
-                    .header("authorization", "Bearer test-admin-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1472,9 +1868,10 @@ mod tests {
                 .clone()
                 .oneshot(
                     Request::builder()
+                        .method("POST")
                         .uri("/admin/api/session")
-                        .header("authorization", "Bearer wrong-token")
-                        .body(Body::empty())
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"admin_token":"wrong-token"}"#))
                         .unwrap(),
                 )
                 .await
@@ -1486,9 +1883,10 @@ mod tests {
         let response = app
             .oneshot(
                 Request::builder()
+                    .method("POST")
                     .uri("/admin/api/session")
-                    .header("authorization", "Bearer wrong-token")
-                    .body(Body::empty())
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"admin_token":"wrong-token"}"#))
                     .unwrap(),
             )
             .await
@@ -1518,6 +1916,8 @@ mod tests {
 
         assert!(!html.contains("localStorage"));
         assert!(!html.contains("sessionStorage"));
+        assert!(!html.contains("Authorization"));
+        assert!(!html.contains("adminToken"));
         assert!(html.contains("/admin/api/providers"));
         assert!(html.contains("/admin/api/models"));
         assert!(html.contains("/admin/api/model-deployments"));
@@ -1526,12 +1926,21 @@ mod tests {
 
     #[tokio::test]
     async fn admin_api_rejects_non_http_provider_urls() {
-        let response = test_router()
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed admin provider validation test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool);
+        let (cookie, csrf_token) = sign_in(app.clone()).await;
+        let response = app
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/admin/api/providers")
-                    .header("authorization", "Bearer test-admin-token")
+                    .header("cookie", cookie_pair(&cookie))
+                    .header("x-csrf-token", csrf_token)
                     .header("content-type", "application/json")
                     .body(Body::from(
                         r#"{"name":"bad-provider","base_url":"file:///tmp/key","api_key_env_var":"OPENAI_API_KEY"}"#,
@@ -1582,6 +1991,7 @@ mod tests {
         .await;
         assert_eq!(deployment["priority"], 10);
 
+        let (cookie, csrf_token) = sign_in(app.clone()).await;
         let response = app
             .oneshot(
                 Request::builder()
@@ -1590,7 +2000,8 @@ mod tests {
                         "/admin/api/model-deployments/{}/disable",
                         deployment["id"].as_str().unwrap()
                     ))
-                    .header("authorization", "Bearer test-admin-token")
+                    .header("cookie", cookie_pair(&cookie))
+                    .header("x-csrf-token", csrf_token)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2112,18 +2523,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_logs_reject_invalid_query_parameters_before_database_access() {
+    async fn request_logs_authenticate_before_validating_query_parameters() {
         assert_eq!(
             get_status(test_router(), "/admin/api/request-logs?limit=201").await,
-            StatusCode::BAD_REQUEST
+            StatusCode::UNAUTHORIZED
         );
     }
 
     #[tokio::test]
-    async fn request_log_trace_lookup_rejects_invalid_uuid_before_database_access() {
+    async fn request_log_trace_lookup_authenticates_before_validating_uuid() {
         assert_eq!(
             get_status(test_router(), "/admin/api/request-logs/by-trace/not-a-uuid").await,
-            StatusCode::BAD_REQUEST
+            StatusCode::UNAUTHORIZED
         );
     }
 
@@ -2136,12 +2547,48 @@ mod tests {
             .ok()?;
 
         sqlx::migrate!().run(&pool).await.ok()?;
-        sqlx::query("truncate request_logs, virtual_key_model_access, virtual_keys, model_deployments, models, providers cascade")
+        sqlx::query("truncate admin_sessions, request_logs, virtual_key_model_access, virtual_keys, model_deployments, models, providers cascade")
             .execute(&pool)
             .await
             .ok()?;
 
         Some(pool)
+    }
+
+    async fn sign_in(app: Router) -> (String, String) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"admin_token":"test-admin-token"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let cookie = session_cookie(&response);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        (cookie, body["csrf_token"].as_str().unwrap().to_owned())
+    }
+
+    fn session_cookie(response: &axum::response::Response) -> String {
+        response
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn cookie_pair(cookie: &str) -> &str {
+        cookie.split(';').next().unwrap()
     }
 
     async fn insert_provider(pool: &PgPool, name: &str) -> Uuid {
@@ -2218,12 +2665,14 @@ mod tests {
     }
 
     async fn post_json(app: Router, uri: &str, body: &str) -> Value {
+        let (cookie, csrf_token) = sign_in(app.clone()).await;
         let response = app
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri(uri)
-                    .header("authorization", "Bearer test-admin-token")
+                    .header("cookie", cookie_pair(&cookie))
+                    .header("x-csrf-token", csrf_token)
                     .header("content-type", "application/json")
                     .body(Body::from(body.to_owned()))
                     .unwrap(),
@@ -2240,12 +2689,14 @@ mod tests {
     }
 
     async fn post_json_ok(app: Router, uri: &str, body: &str) -> Value {
+        let (cookie, csrf_token) = sign_in(app.clone()).await;
         let response = app
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri(uri)
-                    .header("authorization", "Bearer test-admin-token")
+                    .header("cookie", cookie_pair(&cookie))
+                    .header("x-csrf-token", csrf_token)
                     .header("content-type", "application/json")
                     .body(Body::from(body.to_owned()))
                     .unwrap(),
@@ -2289,11 +2740,13 @@ mod tests {
     }
 
     async fn post_status(app: Router, uri: &str, body: &str) -> StatusCode {
+        let (cookie, csrf_token) = sign_in(app.clone()).await;
         app.oneshot(
             Request::builder()
                 .method("POST")
                 .uri(uri)
-                .header("authorization", "Bearer test-admin-token")
+                .header("cookie", cookie_pair(&cookie))
+                .header("x-csrf-token", csrf_token)
                 .header("content-type", "application/json")
                 .body(Body::from(body.to_owned()))
                 .unwrap(),
@@ -2304,11 +2757,12 @@ mod tests {
     }
 
     async fn get_json(app: Router, uri: &str) -> Value {
+        let (cookie, _csrf_token) = sign_in(app.clone()).await;
         let response = app
             .oneshot(
                 Request::builder()
                     .uri(uri)
-                    .header("authorization", "Bearer test-admin-token")
+                    .header("cookie", cookie_pair(&cookie))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2337,11 +2791,12 @@ mod tests {
     }
 
     async fn get_text(app: Router, uri: &str) -> String {
+        let (cookie, _csrf_token) = sign_in(app.clone()).await;
         let response = app
             .oneshot(
                 Request::builder()
                     .uri(uri)
-                    .header("authorization", "Bearer test-admin-token")
+                    .header("cookie", cookie_pair(&cookie))
                     .body(Body::empty())
                     .unwrap(),
             )
