@@ -22,6 +22,7 @@ use uuid::Uuid;
 struct AdminState {
     token: String,
     pool: PgPool,
+    client: reqwest::Client,
     limiter: Arc<Mutex<AdminRateLimiter>>,
 }
 
@@ -29,6 +30,10 @@ pub fn router(token: String, pool: PgPool) -> Router {
     let state = AdminState {
         token,
         pool,
+        client: reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("valid reqwest client"),
         limiter: Arc::new(Mutex::new(AdminRateLimiter::new(60))),
     };
 
@@ -47,6 +52,7 @@ pub fn router(token: String, pool: PgPool) -> Router {
             get(list_providers).post(create_provider),
         )
         .route("/admin/api/providers/{id}", patch(update_provider))
+        .route("/admin/api/providers/{id}/test", post(test_provider))
         .route("/admin/api/providers/{id}/disable", post(disable_provider))
         .route("/admin/api/models", get(list_models).post(create_model))
         .route("/admin/api/models/{id}", patch(update_model))
@@ -396,7 +402,9 @@ async fn list_providers(
 
     let rows = sqlx::query_as(
         r#"
-        select id, name, base_url, api_key_env_var, disabled, created_at, updated_at
+        select id, name, base_url, api_key_env_var, disabled,
+            last_test_status, last_test_message, last_test_latency_ms, last_tested_at,
+            created_at, updated_at
         from providers
         order by name
         "#,
@@ -437,6 +445,23 @@ async fn disable_provider(
 ) -> Result<Json<Provider>, AdminError> {
     authorize(&state, &headers)?;
     let row = crate::usecases::admin::disable_provider(&state.pool, id).await?;
+    Ok(Json(row))
+}
+
+async fn test_provider(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Provider>, AdminError> {
+    authorize(&state, &headers)?;
+    let id = Uuid::parse_str(&id).map_err(|_| AdminError::InvalidInput)?;
+    let row = crate::usecases::admin::test_provider_connectivity(
+        &state.pool,
+        &state.client,
+        id,
+        |name| std::env::var(name).ok(),
+    )
+    .await?;
     Ok(Json(row))
 }
 
@@ -924,6 +949,11 @@ pub(crate) struct Provider {
     base_url: String,
     api_key_env_var: String,
     disabled: bool,
+    last_test_status: Option<String>,
+    last_test_message: Option<String>,
+    last_test_latency_ms: Option<i32>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    last_tested_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -1232,9 +1262,11 @@ mod tests {
     use axum::{
         body::Body,
         http::{Request, StatusCode},
+        routing::get,
     };
     use serde_json::Value;
     use sqlx::postgres::PgPoolOptions;
+    use tokio::net::TcpListener;
     use tower::ServiceExt;
 
     use super::*;
@@ -1311,6 +1343,39 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn provider_connectivity_test_authenticates_before_validating_id() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/providers/not-a-uuid/test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn provider_connectivity_test_rejects_invalid_provider_id() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/providers/not-a-uuid/test")
+                    .header("authorization", "Bearer test-admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1524,6 +1589,124 @@ mod tests {
             .unwrap();
         let disabled: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(disabled["disabled"], true);
+    }
+
+    #[tokio::test]
+    async fn admin_api_tests_provider_connectivity_success() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed provider connectivity test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool.clone());
+        let upstream = models_upstream(StatusCode::OK).await;
+        let env_var = format!("REVUE_HUB_TEST_PROVIDER_KEY_{}", Uuid::now_v7().simple());
+        unsafe {
+            std::env::set_var(&env_var, "test-provider-secret");
+        }
+
+        let provider = post_json(
+            app.clone(),
+            "/admin/api/providers",
+            &format!(
+                r#"{{"name":"provider-test-{}","base_url":"{}","api_key_env_var":"{}"}}"#,
+                Uuid::now_v7().simple(),
+                upstream,
+                env_var
+            ),
+        )
+        .await;
+
+        let tested = post_json_ok(
+            app,
+            &format!(
+                "/admin/api/providers/{}/test",
+                provider["id"].as_str().unwrap()
+            ),
+            "{}",
+        )
+        .await;
+
+        assert_eq!(tested["last_test_status"], "success");
+        assert_eq!(tested["last_test_message"], "upstream returned HTTP 200");
+        assert!(
+            tested["last_test_latency_ms"]
+                .as_i64()
+                .is_some_and(|latency| latency >= 0)
+        );
+        assert!(tested["last_tested_at"].as_str().is_some());
+        assert!(tested.get("api_key").is_none());
+    }
+
+    #[tokio::test]
+    async fn admin_api_tests_provider_connectivity_failure_and_missing_secret() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed provider connectivity test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let app = router("test-admin-token".to_owned(), pool.clone());
+        let upstream = models_upstream(StatusCode::UNAUTHORIZED).await;
+        let env_var = format!("REVUE_HUB_TEST_PROVIDER_KEY_{}", Uuid::now_v7().simple());
+        unsafe {
+            std::env::set_var(&env_var, "test-provider-secret");
+        }
+
+        let provider = post_json(
+            app.clone(),
+            "/admin/api/providers",
+            &format!(
+                r#"{{"name":"provider-test-{}","base_url":"{}","api_key_env_var":"{}"}}"#,
+                Uuid::now_v7().simple(),
+                upstream,
+                env_var
+            ),
+        )
+        .await;
+        let failed = post_json_ok(
+            app.clone(),
+            &format!(
+                "/admin/api/providers/{}/test",
+                provider["id"].as_str().unwrap()
+            ),
+            "{}",
+        )
+        .await;
+        assert_eq!(failed["last_test_status"], "failure");
+        assert_eq!(failed["last_test_message"], "upstream returned HTTP 401");
+        assert!(failed["last_test_latency_ms"].as_i64().is_some());
+
+        let missing_env_var = format!(
+            "REVUE_HUB_TEST_MISSING_PROVIDER_KEY_{}",
+            Uuid::now_v7().simple()
+        );
+        let missing_provider = post_json(
+            app.clone(),
+            "/admin/api/providers",
+            &format!(
+                r#"{{"name":"provider-test-{}","base_url":"https://example.test/v1","api_key_env_var":"{}"}}"#,
+                Uuid::now_v7().simple(),
+                missing_env_var
+            ),
+        )
+        .await;
+        let missing = post_json_ok(
+            app,
+            &format!(
+                "/admin/api/providers/{}/test",
+                missing_provider["id"].as_str().unwrap()
+            ),
+            "{}",
+        )
+        .await;
+        assert_eq!(missing["last_test_status"], "missing_secret");
+        assert_eq!(
+            missing["last_test_message"],
+            "provider secret environment variable is not set"
+        );
+        assert!(missing["last_test_latency_ms"].is_null());
     }
 
     #[tokio::test]
@@ -2058,6 +2241,33 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn models_upstream(status: StatusCode) -> String {
+        let app = Router::new().route(
+            "/models",
+            get(move |headers: HeaderMap| async move {
+                assert_eq!(
+                    headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok()),
+                    Some("Bearer test-provider-secret")
+                );
+                (
+                    status,
+                    Json(serde_json::json!({
+                        "object": "list",
+                        "data": []
+                    })),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
     }
 
     async fn post_status(app: Router, uri: &str, body: &str) -> StatusCode {

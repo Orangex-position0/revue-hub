@@ -60,6 +60,14 @@ _Avoid_: provider type, vendor type
 The observed availability state of a provider or model deployment. The MVP does not maintain provider health outside a single request.
 _Avoid_: circuit state, uptime
 
+**Provider Connectivity Test**:
+A manually triggered admin diagnostic that checks whether a provider can be reached with its configured provider secret. It records the latest result but does not control routing.
+_Avoid_: health check, circuit breaker, probe
+
+**Provider Test Result**:
+The latest recorded outcome of a provider connectivity test, including status, safe message, latency when an upstream request was attempted, and tested time.
+_Avoid_: health state, test log, audit event
+
 **Provider Secret**:
 The upstream credential used to call a provider. In the MVP the gateway stores only the environment variable name that contains the secret, never the secret value itself.
 _Avoid_: provider key, upstream key, API secret
