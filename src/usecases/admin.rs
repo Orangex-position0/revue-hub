@@ -1,4 +1,7 @@
+use std::time::Instant;
+
 use sqlx::PgPool;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::admin::{
@@ -23,7 +26,9 @@ pub(crate) async fn create_provider(
         r#"
         insert into providers (id, name, base_url, api_key_env_var)
         values ($1, $2, $3, $4)
-        returning id, name, base_url, api_key_env_var, disabled, created_at, updated_at
+        returning id, name, base_url, api_key_env_var, disabled,
+            last_test_status, last_test_message, last_test_latency_ms, last_tested_at,
+            created_at, updated_at
         "#,
     )
     .bind(Uuid::now_v7())
@@ -58,7 +63,9 @@ pub(crate) async fn update_provider(
             api_key_env_var = coalesce($4, api_key_env_var),
             updated_at = now()
         where id = $1
-        returning id, name, base_url, api_key_env_var, disabled, created_at, updated_at
+        returning id, name, base_url, api_key_env_var, disabled,
+            last_test_status, last_test_message, last_test_latency_ms, last_tested_at,
+            created_at, updated_at
         "#,
     )
     .bind(id)
@@ -76,13 +83,155 @@ pub(crate) async fn disable_provider(pool: &PgPool, id: Uuid) -> Result<Provider
         update providers
         set disabled = true, updated_at = now()
         where id = $1
-        returning id, name, base_url, api_key_env_var, disabled, created_at, updated_at
+        returning id, name, base_url, api_key_env_var, disabled,
+            last_test_status, last_test_message, last_test_latency_ms, last_tested_at,
+            created_at, updated_at
         "#,
     )
     .bind(id)
     .fetch_optional(pool)
     .await?
     .ok_or(AdminError::NotFound)
+}
+
+pub(crate) async fn test_provider_connectivity(
+    pool: &PgPool,
+    client: &reqwest::Client,
+    id: Uuid,
+    resolve_secret: impl Fn(&str) -> Option<String>,
+) -> Result<Provider, AdminError> {
+    let provider: ProviderConnectivityConfig = sqlx::query_as(
+        r#"
+        select base_url, api_key_env_var
+        from providers
+        where id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(AdminError::NotFound)?;
+
+    let result = match resolve_secret(&provider.api_key_env_var) {
+        Some(secret) if !secret.is_empty() => {
+            test_provider_models(client, &provider.base_url, secret).await
+        }
+        _ => ProviderTestResult::local_failure(
+            "missing_secret",
+            "provider secret environment variable is not set",
+        ),
+    };
+
+    update_provider_test_result(pool, id, result).await
+}
+
+async fn test_provider_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    secret: String,
+) -> ProviderTestResult {
+    let Some(url) = provider_models_url(base_url) else {
+        return ProviderTestResult::local_failure("failure", "invalid provider base URL");
+    };
+    let started = Instant::now();
+    let response = match client.get(url).bearer_auth(secret).send().await {
+        Ok(response) => response,
+        Err(error) if error.is_timeout() => {
+            return ProviderTestResult::remote(
+                "timeout",
+                "request timed out".to_owned(),
+                elapsed_millis(started),
+            );
+        }
+        Err(_) => {
+            return ProviderTestResult::remote(
+                "failure",
+                "failed to connect to upstream".to_owned(),
+                elapsed_millis(started),
+            );
+        }
+    };
+    let latency_ms = elapsed_millis(started);
+    let status = response.status();
+    let message = format!("upstream returned HTTP {}", status.as_u16());
+
+    if status.is_success() {
+        ProviderTestResult::remote("success", message, latency_ms)
+    } else {
+        ProviderTestResult::remote("failure", message, latency_ms)
+    }
+}
+
+fn provider_models_url(base_url: &str) -> Option<reqwest::Url> {
+    let mut url = base_url.trim_end_matches('/').to_owned();
+    url.push_str("/models");
+    reqwest::Url::parse(&url).ok()
+}
+
+fn elapsed_millis(started: Instant) -> i32 {
+    started.elapsed().as_millis().min(i32::MAX as u128) as i32
+}
+
+async fn update_provider_test_result(
+    pool: &PgPool,
+    id: Uuid,
+    result: ProviderTestResult,
+) -> Result<Provider, AdminError> {
+    sqlx::query_as(
+        r#"
+        update providers
+        set last_test_status = $2,
+            last_test_message = $3,
+            last_test_latency_ms = $4,
+            last_tested_at = $5,
+            updated_at = now()
+        where id = $1
+        returning id, name, base_url, api_key_env_var, disabled,
+            last_test_status, last_test_message, last_test_latency_ms, last_tested_at,
+            created_at, updated_at
+        "#,
+    )
+    .bind(id)
+    .bind(result.status)
+    .bind(result.message)
+    .bind(result.latency_ms)
+    .bind(result.tested_at)
+    .fetch_one(pool)
+    .await
+    .map_err(Into::into)
+}
+
+#[derive(sqlx::FromRow)]
+struct ProviderConnectivityConfig {
+    base_url: String,
+    api_key_env_var: String,
+}
+
+struct ProviderTestResult {
+    status: &'static str,
+    message: String,
+    latency_ms: Option<i32>,
+    tested_at: OffsetDateTime,
+}
+
+impl ProviderTestResult {
+    fn remote(status: &'static str, message: String, latency_ms: i32) -> Self {
+        Self {
+            status,
+            message,
+            latency_ms: Some(latency_ms),
+            tested_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    fn local_failure(status: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            latency_ms: None,
+            tested_at: OffsetDateTime::now_utc(),
+        }
+    }
 }
 
 pub(crate) async fn create_model(
@@ -332,4 +481,53 @@ pub(crate) async fn configure_virtual_key_model_access(
         key,
         allowed_model_ids: request.model_ids,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::{Router, routing::get};
+    use tokio::{net::TcpListener, time::sleep};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn provider_models_test_classifies_timeout() {
+        let upstream = slow_models_upstream().await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(1))
+            .build()
+            .unwrap();
+
+        let result =
+            test_provider_models(&client, &format!("{upstream}/"), "test-secret".to_owned()).await;
+
+        assert_eq!(result.status, "timeout");
+        assert_eq!(result.message, "request timed out");
+        assert!(result.latency_ms.is_some());
+    }
+
+    #[test]
+    fn provider_models_url_appends_models_to_base_url() {
+        let url = provider_models_url("https://example.test/v1/").unwrap();
+
+        assert_eq!(url.as_str(), "https://example.test/v1/models");
+    }
+
+    async fn slow_models_upstream() -> String {
+        let app = Router::new().route(
+            "/models",
+            get(|| async {
+                sleep(Duration::from_millis(100)).await;
+                "ok"
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
 }
