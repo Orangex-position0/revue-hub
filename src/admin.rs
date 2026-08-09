@@ -128,6 +128,8 @@ async fn console() -> Html<&'static str> {
       <select id="key-kind"><option value="test">test</option><option value="live">live</option></select>
       <input id="key-budget" type="number" placeholder="budget tokens">
       <input id="key-rpm" type="number" value="60">
+      <input id="key-tpm" type="number" placeholder="token/minute limit">
+      <input id="key-expires" placeholder="expires at RFC3339">
       <input id="key-models" placeholder="model ids, comma separated">
       <button id="create-key" type="button">Create Key</button>
       <pre id="keys"></pre>
@@ -183,11 +185,15 @@ async fn console() -> Html<&'static str> {
     });
     document.getElementById("create-key").addEventListener("click", async () => {
       const budget = document.getElementById("key-budget").value;
+      const tpm = document.getElementById("key-tpm").value;
+      const expires = document.getElementById("key-expires").value;
       await fetch("/admin/api/virtual-keys", { method: "POST", headers: headers(), body: JSON.stringify({
         name: document.getElementById("key-name").value,
         key_kind: document.getElementById("key-kind").value,
         budget_tokens: budget ? Number(budget) : null,
         rpm_limit: Number(document.getElementById("key-rpm").value),
+        tpm_limit: tpm ? Number(tpm) : null,
+        expires_at: expires || null,
         model_ids: document.getElementById("key-models").value.split(",").map(v => v.trim()).filter(Boolean)
       })});
       await refresh();
@@ -578,7 +584,8 @@ async fn list_virtual_keys(
     let rows = sqlx::query_as(
         r#"
         select
-            vk.id, vk.name, vk.key_prefix, vk.key_kind, vk.budget_tokens, vk.rpm_limit, vk.revoked_at,
+            vk.id, vk.name, vk.key_prefix, vk.key_kind, vk.budget_tokens, vk.rpm_limit,
+            vk.tpm_limit, vk.expires_at, vk.revoked_at,
             vk.created_at, vk.updated_at,
             coalesce(sum(l.total_tokens), 0)::bigint as used_tokens,
             case
@@ -749,7 +756,8 @@ pub(crate) async fn fetch_virtual_key(pool: &PgPool, id: Uuid) -> Result<Virtual
     sqlx::query_as(
         r#"
         select
-            vk.id, vk.name, vk.key_prefix, vk.key_kind, vk.budget_tokens, vk.rpm_limit, vk.revoked_at,
+            vk.id, vk.name, vk.key_prefix, vk.key_kind, vk.budget_tokens, vk.rpm_limit,
+            vk.tpm_limit, vk.expires_at, vk.revoked_at,
             vk.created_at, vk.updated_at,
             coalesce(sum(l.total_tokens), 0)::bigint as used_tokens,
             case
@@ -993,6 +1001,9 @@ pub(crate) struct VirtualKey {
     key_kind: String,
     budget_tokens: Option<i32>,
     rpm_limit: i32,
+    tpm_limit: Option<i32>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    expires_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339::option")]
     revoked_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
@@ -1207,6 +1218,9 @@ pub(crate) struct CreateVirtualKeyRequest {
     pub(crate) key_kind: String,
     pub(crate) budget_tokens: Option<i32>,
     pub(crate) rpm_limit: Option<i32>,
+    pub(crate) tpm_limit: Option<i32>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub(crate) expires_at: Option<OffsetDateTime>,
     #[serde(default)]
     pub(crate) model_ids: Vec<Uuid>,
 }
@@ -1762,7 +1776,7 @@ mod tests {
             app.clone(),
             "/admin/api/virtual-keys",
             &format!(
-                r#"{{"name":"orders-service","key_kind":"test","budget_tokens":100,"rpm_limit":2,"model_ids":["{}"]}}"#,
+                r#"{{"name":"orders-service","key_kind":"test","budget_tokens":100,"rpm_limit":2,"tpm_limit":50,"expires_at":"2030-01-01T00:00:00Z","model_ids":["{}"]}}"#,
                 model["id"].as_str().unwrap()
             ),
         )
@@ -1772,6 +1786,8 @@ mod tests {
         assert!(created.get("key_hash").is_none());
         assert_eq!(created["budget_tokens"], 100);
         assert_eq!(created["rpm_limit"], 2);
+        assert_eq!(created["tpm_limit"], 50);
+        assert_eq!(created["expires_at"], "2030-01-01T00:00:00Z");
         assert_eq!(created["used_tokens"], 0);
         assert_eq!(created["remaining_tokens"], 100);
         assert_eq!(created["allowed_model_ids"][0], model["id"]);
@@ -1795,6 +1811,8 @@ mod tests {
         assert!(listed[0].get("key_hash").is_none());
         assert_eq!(listed[0]["budget_tokens"], 100);
         assert_eq!(listed[0]["rpm_limit"], 2);
+        assert_eq!(listed[0]["tpm_limit"], 50);
+        assert_eq!(listed[0]["expires_at"], "2030-01-01T00:00:00Z");
         assert_eq!(listed[0]["used_tokens"], 12);
         assert_eq!(listed[0]["remaining_tokens"], 88);
 

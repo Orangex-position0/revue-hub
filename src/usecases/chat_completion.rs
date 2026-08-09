@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::proxy::{
     LogBase, LogContext, LogRecord, ProviderResult, ProxyError, ProxyState, StreamChatInput,
     authenticate, deployments, error_body, forward, model_id, record_failure, record_later,
-    require_key_rate_limit, require_model_access, stream_chat,
+    require_key_rate_limit, require_key_token_limits, require_model_access, stream_chat,
 };
 
 pub(crate) struct ChatCompletionCommand {
@@ -59,6 +59,22 @@ pub(crate) async fn execute(
             return Err(error.with_trace_id(trace_id));
         }
     };
+    if let Err(error) = require_key_token_limits(&state.pool, &key).await {
+        record_failure(
+            LogBase::new(
+                log_context.clone(),
+                Some(key.id),
+                None,
+                None,
+                error.status,
+                started.elapsed(),
+                false,
+            ),
+            None,
+            error.code,
+        );
+        return Err(error.with_trace_id(trace_id));
+    }
     if let Err(error) = require_key_rate_limit(&state, key.id, key.rpm_limit).await {
         record_failure(
             LogBase::new(

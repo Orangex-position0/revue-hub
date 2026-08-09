@@ -375,6 +375,9 @@ pub(crate) async fn create_virtual_key(
     validate_key_kind(&request.key_kind)?;
     validate_optional_non_negative(request.budget_tokens)?;
     validate_positive(request.rpm_limit.unwrap_or(60))?;
+    if let Some(tpm_limit) = request.tpm_limit {
+        validate_positive(tpm_limit)?;
+    }
 
     let secret = new_virtual_key(&request.key_kind);
     let id = Uuid::now_v7();
@@ -382,8 +385,10 @@ pub(crate) async fn create_virtual_key(
 
     sqlx::query(
         r#"
-        insert into virtual_keys (id, name, key_hash, key_prefix, key_kind, budget_tokens, rpm_limit)
-        values ($1, $2, $3, $4, $5, $6, $7)
+        insert into virtual_keys (
+            id, name, key_hash, key_prefix, key_kind, budget_tokens, rpm_limit, tpm_limit, expires_at
+        )
+        values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         "#,
     )
     .bind(id)
@@ -393,6 +398,8 @@ pub(crate) async fn create_virtual_key(
     .bind(request.key_kind.trim())
     .bind(request.budget_tokens)
     .bind(request.rpm_limit.unwrap_or(60))
+    .bind(request.tpm_limit)
+    .bind(request.expires_at)
     .execute(&mut *tx)
     .await?;
 
