@@ -18,6 +18,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::config::{KeyCacheConfig, KeyCacheMode, RateLimitConfig, RateLimitMode};
@@ -365,26 +366,31 @@ pub(crate) async fn authenticate(
 }
 
 async fn authenticate_pg(pool: &PgPool, hash: &str) -> Result<VirtualKey, ProxyError> {
-    sqlx::query_as(
+    let key: Option<VirtualKey> = sqlx::query_as(
         r#"
-        select id, rpm_limit
+        select id, budget_tokens, rpm_limit, tpm_limit, expires_at
         from virtual_keys
         where key_hash = $1 and revoked_at is null
         "#,
     )
     .bind(hash)
     .fetch_optional(pool)
-    .await?
-    .ok_or_else(|| ProxyError::unauthorized("invalid_api_key"))
+    .await?;
+
+    reject_expired_key(key.ok_or_else(|| ProxyError::unauthorized("invalid_api_key"))?)
 }
 
 async fn authenticate_local(state: &ProxyState, hash: &str) -> Result<VirtualKey, ProxyError> {
     if let Some(key) = state.local_keys.lock().unwrap().get(hash) {
         if key.expires_at > Instant::now() {
-            return Ok(VirtualKey {
+            let key = VirtualKey {
                 id: key.id,
+                budget_tokens: key.budget_tokens,
                 rpm_limit: key.rpm_limit,
-            });
+                tpm_limit: key.tpm_limit,
+                expires_at: key.key_expires_at,
+            };
+            return reject_expired_key(key);
         }
     }
 
@@ -396,10 +402,14 @@ async fn authenticate_local(state: &ProxyState, hash: &str) -> Result<VirtualKey
 async fn authenticate_redis(state: &ProxyState, hash: &str) -> Result<VirtualKey, ProxyError> {
     if let Some(key) = state.local_keys.lock().unwrap().get(hash) {
         if key.expires_at > Instant::now() {
-            return Ok(VirtualKey {
+            let key = VirtualKey {
                 id: key.id,
+                budget_tokens: key.budget_tokens,
                 rpm_limit: key.rpm_limit,
-            });
+                tpm_limit: key.tpm_limit,
+                expires_at: key.key_expires_at,
+            };
+            return reject_expired_key(key);
         }
     }
 
@@ -407,7 +417,7 @@ async fn authenticate_redis(state: &ProxyState, hash: &str) -> Result<VirtualKey
         if let Ok(Some(value)) = redis_get(redis, &format!("vk:{hash}")).await {
             if let Some(key) = parse_cached_key(&value) {
                 cache_local_key(state, hash, &key);
-                return Ok(key);
+                return reject_expired_key(key);
             }
             if Uuid::parse_str(&value).is_ok() {
                 let key = authenticate_pg(&state.pool, hash).await?;
@@ -423,12 +433,27 @@ async fn authenticate_redis(state: &ProxyState, hash: &str) -> Result<VirtualKey
         let _ = redis_set_ex(
             redis,
             &format!("vk:{hash}"),
-            &format!("{}:{}", key.id, key.rpm_limit),
+            &format!(
+                "{}:{}:{}:{}:{}",
+                key.id,
+                key.rpm_limit,
+                cache_i32(key.tpm_limit),
+                cache_i32(key.budget_tokens),
+                cache_time(key.expires_at)
+            ),
             state.key_cache.local_ttl_seconds,
         )
         .await;
     }
     Ok(key)
+}
+
+fn reject_expired_key(key: VirtualKey) -> Result<VirtualKey, ProxyError> {
+    if key.is_expired() {
+        Err(ProxyError::unauthorized("expired_api_key"))
+    } else {
+        Ok(key)
+    }
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -473,23 +498,112 @@ pub(crate) async fn require_key_rate_limit(
     }
 }
 
+pub(crate) async fn require_key_token_limits(
+    pool: &PgPool,
+    key: &VirtualKey,
+) -> Result<(), ProxyError> {
+    if let Some(budget_tokens) = key.budget_tokens {
+        let used_tokens: i64 = sqlx::query_scalar(
+            r#"
+            select coalesce(sum(total_tokens), 0)::bigint
+            from request_logs
+            where virtual_key_id = $1
+            "#,
+        )
+        .bind(key.id)
+        .fetch_one(pool)
+        .await?;
+
+        if used_tokens >= i64::from(budget_tokens) {
+            return Err(ProxyError::rate_limited("budget_exhausted"));
+        }
+    }
+
+    if let Some(tpm_limit) = key.tpm_limit {
+        let used_tokens: i64 = sqlx::query_scalar(
+            r#"
+            select coalesce(sum(total_tokens), 0)::bigint
+            from request_logs
+            where virtual_key_id = $1
+              and created_at >= now() - interval '60 seconds'
+            "#,
+        )
+        .bind(key.id)
+        .fetch_one(pool)
+        .await?;
+
+        if used_tokens >= i64::from(tpm_limit) {
+            return Err(ProxyError::rate_limited("token_rate_limit_exceeded"));
+        }
+    }
+
+    Ok(())
+}
+
 fn cache_local_key(state: &ProxyState, hash: &str, key: &VirtualKey) {
     state.local_keys.lock().unwrap().insert(
         hash.to_owned(),
         CachedKey {
             id: key.id,
+            budget_tokens: key.budget_tokens,
             rpm_limit: key.rpm_limit,
+            tpm_limit: key.tpm_limit,
+            key_expires_at: key.expires_at,
             expires_at: Instant::now() + Duration::from_secs(state.key_cache.local_ttl_seconds),
         },
     );
 }
 
 fn parse_cached_key(value: &str) -> Option<VirtualKey> {
-    let (id, rpm_limit) = value.split_once(':')?;
+    let parts = value.split(':').collect::<Vec<_>>();
+    if parts.len() == 2 {
+        return Some(VirtualKey {
+            id: Uuid::parse_str(parts[0]).ok()?,
+            budget_tokens: None,
+            rpm_limit: parts[1].parse().ok()?,
+            tpm_limit: None,
+            expires_at: None,
+        });
+    }
+    if parts.len() != 5 {
+        return None;
+    }
     Some(VirtualKey {
-        id: Uuid::parse_str(id).ok()?,
-        rpm_limit: rpm_limit.parse().ok()?,
+        id: Uuid::parse_str(parts[0]).ok()?,
+        rpm_limit: parts[1].parse().ok()?,
+        tpm_limit: parse_cached_i32(parts[2])?,
+        budget_tokens: parse_cached_i32(parts[3])?,
+        expires_at: parse_cached_time(parts[4])?,
     })
+}
+
+fn cache_i32(value: Option<i32>) -> String {
+    value.map_or_else(|| "-".to_owned(), |value| value.to_string())
+}
+
+fn parse_cached_i32(value: &str) -> Option<Option<i32>> {
+    if value == "-" {
+        Some(None)
+    } else {
+        Some(Some(value.parse().ok()?))
+    }
+}
+
+fn cache_time(value: Option<OffsetDateTime>) -> String {
+    value.map_or_else(
+        || "-".to_owned(),
+        |value| value.unix_timestamp().to_string(),
+    )
+}
+
+fn parse_cached_time(value: &str) -> Option<Option<OffsetDateTime>> {
+    if value == "-" {
+        Some(None)
+    } else {
+        Some(Some(
+            OffsetDateTime::from_unix_timestamp(value.parse().ok()?).ok()?,
+        ))
+    }
 }
 
 async fn redis_get(client: &redis::Client, key: &str) -> Result<Option<String>, redis::RedisError> {
@@ -719,7 +833,10 @@ struct KeyRateLimiter {
 
 struct CachedKey {
     id: Uuid,
+    budget_tokens: Option<i32>,
     rpm_limit: i32,
+    tpm_limit: Option<i32>,
+    key_expires_at: Option<OffsetDateTime>,
     expires_at: Instant,
 }
 
@@ -1023,7 +1140,17 @@ enum ProviderStreamResult {
 #[derive(sqlx::FromRow)]
 pub(crate) struct VirtualKey {
     pub(crate) id: Uuid,
+    pub(crate) budget_tokens: Option<i32>,
     pub(crate) rpm_limit: i32,
+    pub(crate) tpm_limit: Option<i32>,
+    expires_at: Option<OffsetDateTime>,
+}
+
+impl VirtualKey {
+    fn is_expired(&self) -> bool {
+        self.expires_at
+            .is_some_and(|expires_at| expires_at <= OffsetDateTime::now_utc())
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -1190,6 +1317,28 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let body = json_body(response).await;
         assert_eq!(body["error"]["code"], "invalid_api_key");
+    }
+
+    #[test]
+    fn cached_key_round_trips_virtual_key_governance_fields() {
+        let key_id = Uuid::now_v7();
+        let expires_at = OffsetDateTime::from_unix_timestamp(1_893_456_000).unwrap();
+        let cached = format!(
+            "{}:{}:{}:{}:{}",
+            key_id,
+            60,
+            cache_i32(Some(500)),
+            cache_i32(Some(1_000)),
+            cache_time(Some(expires_at))
+        );
+
+        let key = parse_cached_key(&cached).unwrap();
+
+        assert_eq!(key.id, key_id);
+        assert_eq!(key.rpm_limit, 60);
+        assert_eq!(key.tpm_limit, Some(500));
+        assert_eq!(key.budget_tokens, Some(1_000));
+        assert_eq!(key.expires_at, Some(expires_at));
     }
 
     #[tokio::test]
@@ -1717,6 +1866,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_chat_completion_when_virtual_key_budget_is_exhausted() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed budget enforcement test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = upstream(StatusCode::OK, r#"{"id":"should-not-call"}"#).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        set_key_budget(&pool, fixture.key_id, 8).await;
+        seed_request_tokens(&pool, fixture.key_id, fixture.model_id, 8).await;
+
+        let response = chat_once(router(pool.clone()), &fixture.plaintext_key).await;
+
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = json_body(response).await;
+        assert_eq!(body["error"]["type"], "rate_limit_error");
+        assert_eq!(body["error"]["code"], "budget_exhausted");
+        let log = latest_log(&pool).await;
+        assert_eq!(log.7.as_deref(), Some("budget_exhausted"));
+        assert_eq!(log.5, 0);
+        assert_eq!(log.6, "not_routed");
+    }
+
+    #[tokio::test]
+    async fn rejects_chat_completion_when_virtual_key_tpm_limit_is_exhausted() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!("skipping postgres-backed tpm test; set REVUE_HUB_TEST_DATABASE_URL");
+            return;
+        };
+        let upstream = upstream(StatusCode::OK, r#"{"id":"should-not-call"}"#).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        set_key_tpm(&pool, fixture.key_id, 8).await;
+        seed_request_tokens(&pool, fixture.key_id, fixture.model_id, 8).await;
+
+        let response = chat_once(router(pool.clone()), &fixture.plaintext_key).await;
+
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = json_body(response).await;
+        assert_eq!(body["error"]["type"], "rate_limit_error");
+        assert_eq!(body["error"]["code"], "token_rate_limit_exceeded");
+        let log = latest_log(&pool).await;
+        assert_eq!(log.7.as_deref(), Some("token_rate_limit_exceeded"));
+        assert_eq!(log.5, 0);
+        assert_eq!(log.6, "not_routed");
+    }
+
+    #[tokio::test]
+    async fn rejects_chat_completion_when_virtual_key_is_expired() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed key expiration test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = upstream(StatusCode::OK, r#"{"id":"should-not-call"}"#).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        expire_key(&pool, fixture.key_id).await;
+
+        let response = chat_once(router(pool.clone()), &fixture.plaintext_key).await;
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = json_body(response).await;
+        assert_eq!(body["error"]["type"], "authentication_error");
+        assert_eq!(body["error"]["code"], "expired_api_key");
+        let log = latest_log(&pool).await;
+        assert_eq!(log.7.as_deref(), Some("expired_api_key"));
+        assert_eq!(log.5, 0);
+        assert_eq!(log.6, "not_routed");
+    }
+
+    #[tokio::test]
     async fn redis_rate_limit_uses_shared_counter() {
         let Ok(url) = std::env::var("REVUE_HUB_TEST_REDIS_URL") else {
             eprintln!("skipping redis-backed rate limit test; set REVUE_HUB_TEST_REDIS_URL");
@@ -2133,6 +2354,54 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
+    }
+
+    async fn set_key_budget(pool: &PgPool, key_id: Uuid, budget_tokens: i32) {
+        sqlx::query("update virtual_keys set budget_tokens = $2 where id = $1")
+            .bind(key_id)
+            .bind(budget_tokens)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn set_key_tpm(pool: &PgPool, key_id: Uuid, tpm_limit: i32) {
+        sqlx::query("update virtual_keys set tpm_limit = $2 where id = $1")
+            .bind(key_id)
+            .bind(tpm_limit)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn expire_key(pool: &PgPool, key_id: Uuid) {
+        sqlx::query(
+            "update virtual_keys set expires_at = now() - interval '1 second' where id = $1",
+        )
+        .bind(key_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_request_tokens(pool: &PgPool, key_id: Uuid, model_id: Uuid, total_tokens: i32) {
+        sqlx::query(
+            r#"
+            insert into request_logs (
+                id, trace_id, virtual_key_id, model_id, model_name, status_code,
+                latency_ms, routing_outcome, total_tokens
+            )
+            values ($1, $2, $3, $4, 'gpt-4o-mini', 200, 1, 'primary_success', $5)
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(Uuid::now_v7())
+        .bind(key_id)
+        .bind(model_id)
+        .bind(total_tokens)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     async fn latest_log(

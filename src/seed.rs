@@ -4,6 +4,7 @@ use anyhow::Context;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::config::SeedConfig;
@@ -81,8 +82,10 @@ pub async fn bootstrap(pool: &PgPool, config: &SeedConfig) -> anyhow::Result<()>
         let secret = new_virtual_key(key.key_kind.trim());
         sqlx::query(
             r#"
-            insert into virtual_keys (id, name, key_hash, key_prefix, key_kind, budget_tokens, rpm_limit)
-            values ($1, $2, $3, $4, $5, $6, $7)
+            insert into virtual_keys (
+                id, name, key_hash, key_prefix, key_kind, budget_tokens, rpm_limit, tpm_limit, expires_at
+            )
+            values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             "#,
         )
         .bind(key_id)
@@ -92,6 +95,8 @@ pub async fn bootstrap(pool: &PgPool, config: &SeedConfig) -> anyhow::Result<()>
         .bind(key.key_kind.trim())
         .bind(key.budget_tokens)
         .bind(key.rpm_limit.unwrap_or(60))
+        .bind(key.tpm_limit)
+        .bind(key.expires_at)
         .execute(&mut *tx)
         .await?;
 
@@ -217,6 +222,9 @@ struct SeedVirtualKey {
     key_kind: String,
     budget_tokens: Option<i32>,
     rpm_limit: Option<i32>,
+    tpm_limit: Option<i32>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    expires_at: Option<OffsetDateTime>,
     #[serde(default)]
     models: Vec<String>,
 }
@@ -253,6 +261,10 @@ mod tests {
             [[virtual_keys]]
             name = "seed-orders"
             key_kind = "test"
+            budget_tokens = 100
+            rpm_limit = 30
+            tpm_limit = 50
+            expires_at = "2030-01-01T00:00:00Z"
             models = ["gpt-4o-mini"]
             "#,
         )
@@ -270,14 +282,29 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(count.0, 1);
-        let key: (String, Option<String>) = sqlx::query_as(
-            "select key_prefix, revoked_at::text from virtual_keys where name = 'seed-orders'",
+        let key: (
+            String,
+            Option<i32>,
+            i32,
+            Option<i32>,
+            Option<OffsetDateTime>,
+            Option<String>,
+        ) = sqlx::query_as(
+            r#"
+                select key_prefix, budget_tokens, rpm_limit, tpm_limit, expires_at, revoked_at::text
+                from virtual_keys
+                where name = 'seed-orders'
+                "#,
         )
         .fetch_one(&pool)
         .await
         .unwrap();
         assert!(key.0.starts_with("rh_test_"));
-        assert!(key.1.is_none());
+        assert_eq!(key.1, Some(100));
+        assert_eq!(key.2, 30);
+        assert_eq!(key.3, Some(50));
+        assert_eq!(key.4.unwrap().unix_timestamp(), 1_893_456_000);
+        assert!(key.5.is_none());
 
         let _ = fs::remove_file(path);
     }
