@@ -77,6 +77,35 @@ http://127.0.0.1:3000/admin
 
 The default configuration lives in [config/default.toml](config/default.toml). Environment values from [.env.example](.env.example) can override the TOML defaults.
 
+### Admin Console Frontend
+
+The embedded Admin Console source lives in [admin-web](admin-web). It uses Vite, React, TypeScript, `pnpm`, `react-router`, and `lucide-react`.
+
+Install frontend dependencies:
+
+```powershell
+cd admin-web
+pnpm install
+```
+
+Run the local Vite dev server:
+
+```powershell
+pnpm dev
+```
+
+By default, the Vite dev server proxies `/admin/api/*` to `http://127.0.0.1:3000`. Set `VITE_REVUE_HUB_GATEWAY_URL` before `pnpm dev` to point it at a different gateway.
+
+Run frontend checks:
+
+```powershell
+pnpm lint
+pnpm test -- --run
+pnpm build
+```
+
+For production, build the frontend first. The Rust/Axum gateway serves the built assets from `admin-web/dist/` under `/admin`, and non-API `/admin/*` paths return the React shell for client-side routing. If `admin-web/dist/index.html` is missing, `/admin` returns `503 Service Unavailable` while the rest of the gateway can continue serving API traffic.
+
 ## Mock OpenAI E2E
 
 Use the mock provider when you want to test the full gateway flow without a real OpenAI API key.
@@ -125,6 +154,12 @@ Expected response:
 ## Testing
 
 Run the default checks:
+
+```powershell
+.\scripts\check.ps1
+```
+
+Or run the underlying checks manually:
 
 ```powershell
 cargo test --locked

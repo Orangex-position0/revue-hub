@@ -6,4 +6,6 @@ Revue Hub v0.2.0 keeps Admin Token as the shared management credential, but brow
 
 Missing, unknown, expired, and revoked sessions all return the same `401 unauthorized` Admin API response. Expired sessions are rejected during authentication; P0 does not add a background session cleanup worker because session lifecycle management beyond sign-in, request authentication, and sign-out is not part of the issue.
 
+`GET /admin/api/session` may rotate and return a fresh session-bound CSRF token for an already authenticated browser session so the React shell can recover state-changing request capability after a page refresh without retaining the Admin Token in JavaScript storage.
+
 We considered continuing Bearer Admin Token authentication for all Admin API routes, but that would preserve the exact browser-token exposure this change is meant to remove. We also considered in-memory sessions and full User accounts; in-memory sessions would conflict with PostgreSQL as the gateway source of truth, while User accounts, OAuth, password management, and RBAC remain outside the P0 hardening scope.

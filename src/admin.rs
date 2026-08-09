@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use time::{Duration as TimeDuration, OffsetDateTime, format_description::well_known::Rfc3339};
+use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 const ADMIN_SESSION_COOKIE: &str = "revue_hub_admin_session";
@@ -27,10 +29,15 @@ struct AdminState {
     token: String,
     pool: PgPool,
     client: reqwest::Client,
+    admin_dist_dir: PathBuf,
     limiter: Arc<Mutex<AdminRateLimiter>>,
 }
 
 pub fn router(token: String, pool: PgPool) -> Router {
+    router_with_admin_assets(token, pool, PathBuf::from("admin-web/dist"))
+}
+
+fn router_with_admin_assets(token: String, pool: PgPool, admin_dist_dir: PathBuf) -> Router {
     let state = AdminState {
         token,
         pool,
@@ -38,11 +45,16 @@ pub fn router(token: String, pool: PgPool) -> Router {
             .timeout(Duration::from_secs(5))
             .build()
             .expect("valid reqwest client"),
+        admin_dist_dir: admin_dist_dir.clone(),
         limiter: Arc::new(Mutex::new(AdminRateLimiter::new(60))),
     };
 
     Router::new()
-        .route("/admin", get(console))
+        .nest_service(
+            "/admin/assets",
+            ServeDir::new(admin_dist_dir.join("assets")),
+        )
+        .route("/admin", get(admin_spa))
         .route(
             "/admin/api/session",
             get(session_status).post(sign_in).delete(sign_out),
@@ -92,132 +104,27 @@ pub fn router(token: String, pool: PgPool) -> Router {
             "/admin/api/virtual-keys/{id}/model-access",
             post(configure_virtual_key_model_access),
         )
+        .route("/admin/{*path}", get(admin_spa))
         .with_state(state)
 }
 
-async fn console() -> Html<&'static str> {
-    Html(
-        r#"<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Revue Hub Admin</title></head>
-<body>
-  <main>
-    <h1>Revue Hub Admin</h1>
-    <input id="token" type="password" autocomplete="off" aria-label="Admin token">
-    <button id="connect" type="button">Connect</button>
-    <output id="status"></output>
-    <section>
-      <h2>Providers</h2>
-      <input id="provider-name" placeholder="name">
-      <input id="provider-url" placeholder="https://provider.example/v1">
-      <input id="provider-env" placeholder="PROVIDER_API_KEY">
-      <button id="create-provider" type="button">Create Provider</button>
-      <pre id="providers"></pre>
-    </section>
-    <section>
-      <h2>Models</h2>
-      <input id="model-name" placeholder="gpt-4o-mini">
-      <button id="create-model" type="button">Create Model</button>
-      <pre id="models"></pre>
-    </section>
-    <section>
-      <h2>Model Deployments</h2>
-      <input id="deployment-model" placeholder="model id">
-      <input id="deployment-provider" placeholder="provider id">
-      <input id="deployment-upstream" placeholder="upstream model">
-      <input id="deployment-priority" type="number" value="10">
-      <button id="create-deployment" type="button">Create Deployment</button>
-      <pre id="deployments"></pre>
-    </section>
-    <section>
-      <h2>Virtual Keys</h2>
-      <input id="key-name" placeholder="orders-service">
-      <select id="key-kind"><option value="test">test</option><option value="live">live</option></select>
-      <input id="key-budget" type="number" placeholder="budget tokens">
-      <input id="key-rpm" type="number" value="60">
-      <input id="key-tpm" type="number" placeholder="token/minute limit">
-      <input id="key-expires" placeholder="expires at RFC3339">
-      <input id="key-models" placeholder="model ids, comma separated">
-      <button id="create-key" type="button">Create Key</button>
-      <pre id="keys"></pre>
-    </section>
-    <pre id="dashboard"></pre>
-    <pre id="logs"></pre>
-    <button id="sign-out" type="button">Sign out</button>
-  </main>
-  <script>
-    let csrfToken = "";
-    const readHeaders = () => ({});
-    const writeHeaders = () => ({ "Content-Type": "application/json", "X-CSRF-Token": csrfToken });
-    const get = async (url, target) => {
-      const response = await fetch(url, { headers: readHeaders() });
-      document.getElementById(target).textContent = JSON.stringify(await response.json(), null, 2);
-    };
-    const refresh = async () => {
-      await get("/admin/api/providers", "providers");
-      await get("/admin/api/models", "models");
-      await get("/admin/api/model-deployments", "deployments");
-      await get("/admin/api/virtual-keys", "keys");
-      await get("/admin/api/dashboard", "dashboard");
-      await get("/admin/api/request-logs", "logs");
-    };
-    document.getElementById("connect").addEventListener("click", async () => {
-      const response = await fetch("/admin/api/session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ admin_token: document.getElementById("token").value })
-      });
-      if (response.ok) csrfToken = (await response.json()).csrf_token;
-      document.getElementById("status").textContent = response.ok ? "Connected" : "Rejected";
-      if (response.ok) await refresh();
-    });
-    document.getElementById("create-provider").addEventListener("click", async () => {
-      await fetch("/admin/api/providers", { method: "POST", headers: writeHeaders(), body: JSON.stringify({
-        name: document.getElementById("provider-name").value,
-        base_url: document.getElementById("provider-url").value,
-        api_key_env_var: document.getElementById("provider-env").value
-      })});
-      await refresh();
-    });
-    document.getElementById("create-model").addEventListener("click", async () => {
-      await fetch("/admin/api/models", { method: "POST", headers: writeHeaders(), body: JSON.stringify({
-        name: document.getElementById("model-name").value
-      })});
-      await refresh();
-    });
-    document.getElementById("create-deployment").addEventListener("click", async () => {
-      await fetch("/admin/api/model-deployments", { method: "POST", headers: writeHeaders(), body: JSON.stringify({
-        model_id: document.getElementById("deployment-model").value,
-        provider_id: document.getElementById("deployment-provider").value,
-        upstream_model_name: document.getElementById("deployment-upstream").value,
-        priority: Number(document.getElementById("deployment-priority").value)
-      })});
-      await refresh();
-    });
-    document.getElementById("create-key").addEventListener("click", async () => {
-      const budget = document.getElementById("key-budget").value;
-      const tpm = document.getElementById("key-tpm").value;
-      const expires = document.getElementById("key-expires").value;
-      await fetch("/admin/api/virtual-keys", { method: "POST", headers: writeHeaders(), body: JSON.stringify({
-        name: document.getElementById("key-name").value,
-        key_kind: document.getElementById("key-kind").value,
-        budget_tokens: budget ? Number(budget) : null,
-        rpm_limit: Number(document.getElementById("key-rpm").value),
-        tpm_limit: tpm ? Number(tpm) : null,
-        expires_at: expires || null,
-        model_ids: document.getElementById("key-models").value.split(",").map(v => v.trim()).filter(Boolean)
-      })});
-      await refresh();
-    });
-    document.getElementById("sign-out").addEventListener("click", async () => {
-      await fetch("/admin/api/session", { method: "DELETE", headers: { "X-CSRF-Token": csrfToken } });
-      csrfToken = "";
-      document.getElementById("status").textContent = "Signed out";
-    });
-  </script>
-</body>
-</html>"#,
-    )
+async fn admin_spa(State(state): State<AdminState>) -> Response {
+    match tokio::fs::read_to_string(state.admin_dist_dir.join("index.html")).await {
+        Ok(index) => Html(index).into_response(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Admin Console assets are not built. Run `pnpm build` in admin-web.",
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::error!(%error, "failed to read admin console assets");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Admin Console assets are unavailable.",
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn sign_in(
@@ -262,9 +169,16 @@ async fn session_status(
     headers: HeaderMap,
 ) -> Result<Json<AdminSessionResponse>, AdminError> {
     let session = authorize_read(&state, &headers).await?;
+    let csrf_token = new_secret_token();
+    sqlx::query("update admin_sessions set csrf_hash = $1 where id = $2")
+        .bind(secret_hash(&csrf_token))
+        .bind(session.id)
+        .execute(&state.pool)
+        .await?;
+
     Ok(Json(AdminSessionResponse {
         status: "ok",
-        csrf_token: None,
+        csrf_token: Some(csrf_token),
         expires_at: session.expires_at,
     }))
 }
@@ -1896,11 +1810,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admin_console_loads_without_persisting_token() {
-        let response = test_router()
+    async fn admin_console_returns_503_when_assets_are_missing() {
+        let missing_dist =
+            std::env::temp_dir().join(format!("revue-hub-missing-admin-dist-{}", Uuid::now_v7()));
+        let response =
+            router_with_admin_assets("test-admin-token".to_owned(), test_pool(), missing_dist)
+                .oneshot(
+                    Request::builder()
+                        .uri("/admin")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+
+        assert!(text.contains("Admin Console assets are not built"));
+    }
+
+    #[tokio::test]
+    async fn admin_console_serves_spa_for_deep_links() {
+        let dist = std::env::temp_dir().join(format!("revue-hub-admin-dist-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(
+            dist.join("index.html"),
+            r#"<!doctype html><div id="root">Revue Hub Admin Shell</div>"#,
+        )
+        .unwrap();
+
+        let response = router_with_admin_assets("test-admin-token".to_owned(), test_pool(), dist)
             .oneshot(
                 Request::builder()
-                    .uri("/admin")
+                    .uri("/admin/models")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1909,19 +1856,12 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::OK);
 
-        let body = axum::body::to_bytes(response.into_body(), 16384)
+        let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
         let html = std::str::from_utf8(&body).unwrap();
 
-        assert!(!html.contains("localStorage"));
-        assert!(!html.contains("sessionStorage"));
-        assert!(!html.contains("Authorization"));
-        assert!(!html.contains("adminToken"));
-        assert!(html.contains("/admin/api/providers"));
-        assert!(html.contains("/admin/api/models"));
-        assert!(html.contains("/admin/api/model-deployments"));
-        assert!(html.contains("/admin/api/virtual-keys"));
+        assert!(html.contains("Revue Hub Admin Shell"));
     }
 
     #[tokio::test]

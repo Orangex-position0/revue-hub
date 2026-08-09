@@ -1,3 +1,5 @@
 /target
+admin-web/node_modules/
+admin-web/dist/
 .codebase-memory/
 .scratch/
