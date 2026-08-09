@@ -64,6 +64,14 @@ _Avoid_: provider type, vendor type
 The observed availability state of a provider or model deployment. The MVP does not maintain provider health outside a single request.
 _Avoid_: circuit state, uptime
 
+**Provider Connectivity Test**:
+A manually triggered admin diagnostic that checks whether a provider can be reached with its configured provider secret. It records the latest result but does not control routing.
+_Avoid_: health check, circuit breaker, probe
+
+**Provider Test Result**:
+The latest recorded outcome of a provider connectivity test, including status, safe message, latency when an upstream request was attempted, and tested time.
+_Avoid_: health state, test log, audit event
+
 **Provider Secret**:
 The upstream credential used to call a provider. In the MVP the gateway stores only the environment variable name that contains the secret, never the secret value itself.
 _Avoid_: provider key, upstream key, API secret
@@ -77,19 +85,19 @@ The point after which a streaming response can no longer move to another model d
 _Avoid_: stream retry, stream failover
 
 **Budget**:
-The declared spending allowance for a virtual key or team. In the MVP it is tracked for visibility but does not block requests.
-_Avoid_: quota, balance, credit
+The declared token allowance for a virtual key or team. A budget can block requests once recorded spend has reached the allowance; it is not a money budget.
+_Avoid_: cost budget, spend budget, request quota
 
 **Spend**:
-The recorded token consumption attributed to a virtual key, team, model, and request. Spend is historical evidence, not an authorization decision or money calculation in the MVP.
+The recorded token consumption attributed to a virtual key, team, model, and request. Spend is historical evidence based on provider-reported usage, not a money calculation.
 _Avoid_: billing, charge, cost
 
 **Usage**:
-The token counts reported by the upstream provider for a request. The MVP records provider-reported usage only and does not estimate missing token counts.
+The token counts reported by the upstream provider for a request. The gateway records provider-reported usage only and does not estimate missing token counts.
 _Avoid_: token estimate, metering
 
 **Rate Limit**:
-The gateway-enforced request allowance for a virtual key. In the MVP it is a hard requests-per-minute limit; token-per-minute and team-level limits are deferred.
+The gateway-enforced short-window allowance for a virtual key. It can limit requests per minute or tokens per minute; team-level limits are deferred.
 _Avoid_: throttle, quota
 
 **Model Access**:
