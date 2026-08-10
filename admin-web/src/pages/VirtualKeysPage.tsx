@@ -21,16 +21,22 @@ const columns = [
   },
   {
     key: 'budget',
-    header: 'Budget tokens',
-    render: (row: VirtualKey) => number(row.budget_tokens),
+    header: 'Used / Budget',
+    render: (row: VirtualKey) => `${number(row.used_tokens)} / ${budgetLabel(row.budget_tokens)}`,
+  },
+  {
+    key: 'remaining',
+    header: 'Remaining',
+    render: (row: VirtualKey) => remainingLabel(row),
   },
   { key: 'rpm', header: 'RPM', render: (row: VirtualKey) => number(row.rpm_limit) },
+  { key: 'tpm', header: 'TPM', render: (row: VirtualKey) => number(row.tpm_limit) },
   {
     key: 'status',
     header: 'Status',
     render: (row: VirtualKey) => (
-      <StatusBadge tone={row.revoked_at ? 'warn' : 'good'}>
-        {row.status ?? (row.revoked_at ? 'revoked' : 'active')}
+      <StatusBadge tone={keyStatus(row) === 'active' ? 'good' : 'warn'}>
+        {keyStatus(row)}
       </StatusBadge>
     ),
   },
@@ -58,4 +64,31 @@ export function VirtualKeysPage({ onUnauthorized }: VirtualKeysPageProps) {
       ) : null}
     </PageFrame>
   )
+}
+
+function budgetLabel(value: number | null): string {
+  return value === null ? 'Unlimited' : number(value)
+}
+
+function remainingLabel(row: VirtualKey): string {
+  if (row.remaining_tokens !== null && row.remaining_tokens !== undefined) {
+    return number(row.remaining_tokens)
+  }
+  if (row.budget_tokens === null) {
+    return 'Unlimited'
+  }
+  return number(Math.max(row.budget_tokens - row.used_tokens, 0))
+}
+
+function keyStatus(row: VirtualKey): string {
+  if (row.status) {
+    return row.status
+  }
+  if (row.revoked_at) {
+    return 'revoked'
+  }
+  if (row.expires_at && Date.parse(row.expires_at) <= Date.now()) {
+    return 'expired'
+  }
+  return 'active'
 }

@@ -74,6 +74,7 @@ fn router_with_admin_assets(token: String, pool: PgPool, admin_dist_dir: PathBuf
         .route("/admin/api/providers/{id}/test", post(test_provider))
         .route("/admin/api/providers/{id}/disable", post(disable_provider))
         .route("/admin/api/models", get(list_models).post(create_model))
+        .route("/admin/api/openai-models", get(list_openai_models))
         .route("/admin/api/models/{id}", patch(update_model))
         .route("/admin/api/models/{id}/disable", post(disable_model))
         .route(
@@ -479,6 +480,37 @@ async fn list_models(
     .await?;
 
     Ok(Json(rows))
+}
+
+async fn list_openai_models(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<OpenAiModelList>, AdminError> {
+    authorize_read(&state, &headers).await?;
+
+    let models: Vec<String> = sqlx::query_scalar(
+        r#"
+        select name
+        from models
+        where disabled = false
+        order by created_at, name
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    Ok(Json(OpenAiModelList {
+        object: "list",
+        data: models
+            .into_iter()
+            .map(|id| OpenAiModel {
+                id,
+                object: "model",
+                created: 0,
+                owned_by: "revue-hub",
+            })
+            .collect(),
+    }))
 }
 
 async fn create_model(
@@ -1083,6 +1115,20 @@ pub(crate) struct Model {
     created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     updated_at: OffsetDateTime,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiModelList {
+    object: &'static str,
+    data: Vec<OpenAiModel>,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiModel {
+    id: String,
+    object: &'static str,
+    created: i64,
+    owned_by: &'static str,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -1933,6 +1979,7 @@ mod tests {
 
         let (cookie, csrf_token) = sign_in(app.clone()).await;
         let response = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1954,6 +2001,12 @@ mod tests {
             .unwrap();
         let disabled: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(disabled["disabled"], true);
+
+        let openai_models = get_json(app, "/admin/api/openai-models").await;
+        assert_eq!(openai_models["object"], "list");
+        assert_eq!(openai_models["data"][0]["id"], "gpt-4o-mini");
+        assert_eq!(openai_models["data"][0]["object"], "model");
+        assert_eq!(openai_models["data"][0]["owned_by"], "revue-hub");
     }
 
     #[tokio::test]

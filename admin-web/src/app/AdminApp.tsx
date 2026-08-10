@@ -6,14 +6,12 @@ import {
   KeyRound,
   LogOut,
   RadioTower,
-  Route,
   ScrollText,
 } from 'lucide-react'
 import { NavLink, Navigate, Route as RouterRoute, Routes } from 'react-router'
 
 import { useSession } from '../features/admin/useSession'
 import { DashboardPage } from '../pages/DashboardPage'
-import { DeploymentsPage } from '../pages/DeploymentsPage'
 import { MetricsPage } from '../pages/MetricsPage'
 import { ModelsPage } from '../pages/ModelsPage'
 import { ProvidersPage } from '../pages/ProvidersPage'
@@ -24,8 +22,7 @@ import { VirtualKeysPage } from '../pages/VirtualKeysPage'
 const navItems = [
   { to: '/', label: 'Dashboard', icon: Gauge },
   { to: '/providers', label: 'Providers', icon: RadioTower },
-  { to: '/models', label: 'Models', icon: Boxes },
-  { to: '/deployments', label: 'Deployments', icon: Route },
+  { to: '/models', label: 'Models & Routing', icon: Boxes },
   { to: '/virtual-keys', label: 'Virtual Keys', icon: KeyRound },
   { to: '/request-logs', label: 'Request Logs', icon: ScrollText },
   { to: '/metrics', label: 'Metrics', icon: BarChart3 },
@@ -97,16 +94,17 @@ export function AdminApp() {
               path="/"
             />
             <RouterRoute
-              element={<ProvidersPage onUnauthorized={session.expireSession} />}
+              element={
+                <ProvidersPage
+                  csrfToken={session.csrfToken ?? ''}
+                  onUnauthorized={session.expireSession}
+                />
+              }
               path="/providers"
             />
             <RouterRoute
               element={<ModelsPage onUnauthorized={session.expireSession} />}
               path="/models"
-            />
-            <RouterRoute
-              element={<DeploymentsPage onUnauthorized={session.expireSession} />}
-              path="/deployments"
             />
             <RouterRoute
               element={<VirtualKeysPage onUnauthorized={session.expireSession} />}
