@@ -9,6 +9,10 @@ use uuid::Uuid;
 
 use crate::config::SeedConfig;
 
+/// Bootstraps local/dev/demo data from a seed file.
+///
+/// This is not a production configuration mechanism; manage production
+/// providers, models, deployments, and virtual keys through admin operations.
 pub async fn bootstrap(pool: &PgPool, config: &SeedConfig) -> anyhow::Result<()> {
     let path = Path::new(&config.path);
     if !path.exists() {

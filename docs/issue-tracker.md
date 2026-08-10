@@ -3,6 +3,26 @@
 Tracker: GitHub Issues
 Repository: Orangex-position0/revue-hub
 
+## Issue Naming
+
+Use concise English titles.
+
+Format:
+
+- Spec: <release or feature>
+- Feature: <user-visible capability>
+- Bug: <broken behavior>
+- Chore: <maintenance task>
+- Docs: <documentation task>
+
+Examples:
+
+- Spec: Revue Hub v0.2.0 P0 hardening
+- Feature: Add OpenAI-compatible models endpoint
+- Feature: Add Admin Token sign-in session
+- Bug: Reject expired Virtual Keys before routing
+- Docs: Add GitHub issue tracker labels
+
 ## Labels
 
 ### Type
