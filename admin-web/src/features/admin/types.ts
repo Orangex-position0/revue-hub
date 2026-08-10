@@ -18,20 +18,19 @@ export interface DashboardSummary {
 export interface Provider {
   id: string
   name: string
-  kind?: string
   base_url: string
-  api_key_env_var?: string
-  enabled: boolean
-  latest_test_status?: string | null
-  latest_test_message?: string | null
-  latest_test_latency_ms?: number | null
-  latest_tested_at?: string | null
+  api_key_env_var: string
+  disabled: boolean
+  last_test_status?: string | null
+  last_test_message?: string | null
+  last_test_latency_ms?: number | null
+  last_tested_at?: string | null
 }
 
 export interface Model {
   id: string
   name: string
-  enabled: boolean
+  disabled: boolean
 }
 
 export interface ModelDeployment {
@@ -42,7 +41,7 @@ export interface ModelDeployment {
   provider_name?: string
   upstream_model_name: string
   priority: number
-  enabled: boolean
+  disabled: boolean
 }
 
 export interface VirtualKey {
@@ -52,6 +51,8 @@ export interface VirtualKey {
   key_prefix?: string
   display_prefix?: string
   budget_tokens: number | null
+  used_tokens: number
+  remaining_tokens?: number | null
   rpm_limit: number | null
   tpm_limit?: number | null
   expires_at?: string | null
@@ -62,7 +63,10 @@ export interface VirtualKey {
 export interface RequestLog {
   id: string
   trace_id?: string
-  model_name: string
+  virtual_key_id?: string | null
+  model_id?: string | null
+  model_name: string | null
+  provider_id?: string | null
   provider_name: string | null
   status_code: number
   latency_ms: number
@@ -83,4 +87,39 @@ export interface RequestLogPage {
   limit: number
   offset: number
   total: number
+}
+
+export interface RequestLogQuery {
+  created_from?: string
+  created_to?: string
+  virtual_key_id?: string
+  provider_id?: string
+  model_id?: string
+  model_name?: string
+  status_code?: string
+  status_min?: string
+  status_max?: string
+  error_code?: string
+  has_error?: string
+  limit?: number
+  offset?: number
+}
+
+export interface OpenAiModel {
+  id: string
+  object: 'model'
+  created: number
+  owned_by: string
+}
+
+export interface OpenAiModelList {
+  object: 'list'
+  data: OpenAiModel[]
+}
+
+export interface ModelsRouting {
+  models: Model[]
+  deployments: ModelDeployment[]
+  providers: Provider[]
+  openAiModels: OpenAiModelList
 }

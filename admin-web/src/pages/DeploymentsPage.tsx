@@ -32,7 +32,7 @@ const columns = [
     key: 'enabled',
     header: 'Enabled',
     render: (row: ModelDeployment) => (
-      <StatusBadge tone={row.enabled ? 'good' : 'warn'}>{bool(row.enabled)}</StatusBadge>
+      <StatusBadge tone={row.disabled ? 'warn' : 'good'}>{bool(!row.disabled)}</StatusBadge>
     ),
   },
 ]
