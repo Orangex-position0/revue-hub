@@ -68,18 +68,45 @@ export interface RequestLog {
   model_name: string | null
   provider_id?: string | null
   provider_name: string | null
+  model_deployment_id?: string | null
   status_code: number
   latency_ms: number
   fallback_used: boolean
   is_streaming?: boolean
   attempt_count?: number
   routing_outcome?: string | null
+  route_attempts_complete?: boolean
+  stream_outcome?: 'completed' | 'failed' | 'interrupted' | null
+  stream_interruption_class?:
+    | 'upstream_before_first_chunk'
+    | 'upstream_after_first_chunk'
+    | 'caller_disconnected'
+    | null
   error_code: string | null
   error_message: string | null
   prompt_tokens: number | null
   completion_tokens: number | null
   total_tokens: number | null
   created_at: string
+}
+
+export interface RouteAttemptLog {
+  id: string
+  attempt_order: number
+  provider_id: string | null
+  provider_name: string
+  model_deployment_id: string | null
+  upstream_model_name: string
+  started_at: string
+  latency_ms: number
+  outcome: 'succeeded' | 'rejected' | 'failed' | 'cancelled'
+  error_class: string | null
+  upstream_status_code: number | null
+  next_attempt_followed: boolean
+}
+
+export interface RequestLogDetail extends RequestLog {
+  route_attempts: RouteAttemptLog[]
 }
 
 export interface RequestLogPage {
@@ -101,6 +128,8 @@ export interface RequestLogQuery {
   status_max?: string
   error_code?: string
   has_error?: string
+  stream_outcome?: string
+  stream_interruption_class?: string
   limit?: number
   offset?: number
 }

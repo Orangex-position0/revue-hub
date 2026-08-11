@@ -17,6 +17,8 @@ describe('admin api client', () => {
 
     await getRequestLogs({
       created_from: '2029-01-01T08:30',
+      stream_outcome: 'interrupted',
+      stream_interruption_class: 'caller_disconnected',
       limit: 25,
       offset: 0,
     })
@@ -24,5 +26,7 @@ describe('admin api client', () => {
     const requestedUrl = String(fetchMock.mock.calls[0]?.[0])
     const expected = encodeURIComponent(new Date('2029-01-01T08:30').toISOString())
     expect(requestedUrl).toContain(`created_from=${expected}`)
+    expect(requestedUrl).toContain('stream_outcome=interrupted')
+    expect(requestedUrl).toContain('stream_interruption_class=caller_disconnected')
   })
 })

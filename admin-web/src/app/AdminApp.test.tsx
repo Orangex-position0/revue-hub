@@ -169,14 +169,78 @@ describe('AdminApp', () => {
         })
       }
       if (url === '/admin/api/request-logs/by-trace/92000000-0000-0000-0000-000000000001') {
-        return jsonResponse(requestLog({ error_code: 'budget_exhausted' }))
+        return jsonResponse(
+          requestLog({
+            error_code: 'budget_exhausted',
+            model_deployment_id: 'deployment-2',
+            stream_outcome: 'interrupted',
+            stream_interruption_class: 'caller_disconnected',
+            route_attempts_complete: true,
+            route_attempts: [
+              {
+                id: 'attempt-1',
+                attempt_order: 1,
+                provider_id: 'provider-1',
+                provider_name: 'primary-openai',
+                model_deployment_id: 'deployment-1',
+                upstream_model_name: 'gpt-4o-mini-primary',
+                started_at: '2029-01-01T00:00:00Z',
+                latency_ms: 25,
+                outcome: 'failed',
+                error_class: 'provider_unavailable',
+                upstream_status_code: 503,
+                next_attempt_followed: true,
+              },
+              {
+                id: 'attempt-2',
+                attempt_order: 2,
+                provider_id: 'provider-2',
+                provider_name: 'fallback-openai',
+                model_deployment_id: 'deployment-2',
+                upstream_model_name: 'gpt-4o-mini-fallback',
+                started_at: '2029-01-01T00:00:00Z',
+                latency_ms: 18,
+                outcome: 'succeeded',
+                error_class: null,
+                upstream_status_code: 200,
+                next_attempt_followed: false,
+              },
+            ],
+          }),
+        )
+      }
+      if (url === '/admin/api/request-logs/by-trace/92000000-0000-0000-0000-000000000002') {
+        return jsonResponse(
+          requestLog({
+            trace_id: '92000000-0000-0000-0000-000000000002',
+            route_attempts_complete: false,
+            route_attempts: [],
+          }),
+        )
+      }
+      if (url === '/admin/api/request-logs/by-trace/92000000-0000-0000-0000-000000000003') {
+        return jsonResponse(
+          requestLog({
+            trace_id: '92000000-0000-0000-0000-000000000003',
+            route_attempts_complete: true,
+            route_attempts: [],
+          }),
+        )
       }
       if (url.startsWith('/admin/api/request-logs?')) {
         if (url.includes('has_error=true')) {
           expect(url).toContain('status_min=400')
+          expect(url).toContain('stream_outcome=interrupted')
+          expect(url).toContain('stream_interruption_class=caller_disconnected')
         }
         return jsonResponse({
-          data: [requestLog({ error_code: 'budget_exhausted' })],
+          data: [
+            requestLog({
+              error_code: 'budget_exhausted',
+              stream_outcome: 'interrupted',
+              stream_interruption_class: 'caller_disconnected',
+            }),
+          ],
           limit: 25,
           offset: 0,
           total: 1,
@@ -202,6 +266,12 @@ describe('AdminApp', () => {
     expect(await screen.findByText('budget_exhausted')).toBeVisible()
     fireEvent.change(screen.getByLabelText('Minimum status'), { target: { value: '400' } })
     fireEvent.change(screen.getByLabelText('Has error'), { target: { value: 'true' } })
+    fireEvent.change(screen.getByLabelText('Stream outcome'), {
+      target: { value: 'interrupted' },
+    })
+    fireEvent.change(screen.getByLabelText('Interruption class'), {
+      target: { value: 'caller_disconnected' },
+    })
     fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }))
 
     await waitFor(() => {
@@ -211,6 +281,24 @@ describe('AdminApp', () => {
     fireEvent.click(screen.getByRole('button', { name: /view request log/i }))
     expect(await screen.findByRole('complementary', { name: 'Request log detail' })).toBeVisible()
     expect(screen.getByText('92000000-0000-0000-0000-000000000001')).toBeVisible()
+    expect(await screen.findByRole('table', { name: 'Route attempts' })).toBeVisible()
+    expect(screen.getByText('fallback-openai')).toBeVisible()
+    expect(screen.getByText('provider_unavailable')).toBeVisible()
+    expect(screen.getByText('deployment-2')).toBeVisible()
+    expect(screen.getAllByText('interrupted').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('caller_disconnected').length).toBeGreaterThan(0)
+
+    fireEvent.change(screen.getByLabelText('Trace ID'), {
+      target: { value: '92000000-0000-0000-0000-000000000002' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Find trace' }))
+    expect(await screen.findByText('Attempt details were not recorded.')).toBeVisible()
+
+    fireEvent.change(screen.getByLabelText('Trace ID'), {
+      target: { value: '92000000-0000-0000-0000-000000000003' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Find trace' }))
+    expect(await screen.findByText('No provider attempt was started.')).toBeVisible()
   })
 
   it('shows virtual key usage, remaining budget, limits, and status', async () => {
@@ -294,6 +382,7 @@ function requestLog(overrides: Record<string, unknown> = {}) {
     is_streaming: false,
     attempt_count: 1,
     routing_outcome: 'not_routed',
+    route_attempts_complete: false,
     error_code: null,
     error_message: null,
     prompt_tokens: 10,

@@ -498,6 +498,19 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 
+.route-attempts {
+  padding: 12px;
+}
+
+.route-attempts h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+
+.route-attempts .table-note {
+  margin: 0;
+}
+
 .metrics-text {
   overflow: auto;
   min-height: 360px;
