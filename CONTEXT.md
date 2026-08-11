@@ -5,8 +5,12 @@ Revue Hub is an internal AI Gateway context for governing LLM access through sha
 ## Language
 
 **Virtual Key**:
-The gateway credential used by an application or calling client to access LLM models. It uses an `rh_live_` or `rh_test_` prefix, is shown only once when created, and is stored as a hash plus display prefix.
+The gateway credential used by a caller to access LLM models. It uses an `rh_live_` or `rh_test_` prefix, is shown only once when created, and is stored as a hash plus display prefix.
 _Avoid_: API key, token, credential
+
+**Caller**:
+An application or service that uses a virtual key to make inference requests through the gateway. A caller is not a user or an admin operator.
+_Avoid_: client, consumer, user
 
 **Key Mode**:
 The `test` or `live` classification carried by a virtual key. It is not a full environment model.
@@ -84,6 +88,14 @@ _Avoid_: failover, backup route
 The point after which a streaming response can no longer move to another model deployment. In the MVP fallback is allowed only before the first upstream chunk is sent to the caller.
 _Avoid_: stream retry, stream failover
 
+**Stream Outcome**:
+The final request-level lifecycle result of a streaming caller request: completed, failed, or interrupted. A stream is completed only when its protocol terminal event reaches the caller, even when fallback involves multiple provider attempts.
+_Avoid_: routing outcome, attempt outcome
+
+**Stream Interruption Class**:
+The terminal reason a stream did not complete, distinguishing upstream failure before the first chunk, upstream failure after the first chunk, and caller disconnect. A provider failure absorbed by successful fallback is a Route Attempt outcome, not a stream interruption.
+_Avoid_: stream error, routing outcome
+
 **Budget**:
 The declared token allowance for a virtual key or team. A budget can block requests once recorded spend has reached the allowance; it is not a money budget.
 _Avoid_: cost budget, spend budget, request quota
@@ -109,8 +121,28 @@ The metadata-only audit record for one caller request as seen by the gateway. In
 _Avoid_: attempt log, trace, event
 
 **Route Attempt Log**:
-The detailed record of each provider attempt made while serving one caller request. This is deferred beyond the MVP.
+The detailed historical record of one actual upstream request started against a provider while serving one caller request, retaining the provider and model deployment identities as they were at attempt time. Selecting, filtering, or rejecting a model deployment before an upstream request starts does not create a route attempt log.
 _Avoid_: request log, retry log
+
+**Route Attempt Outcome**:
+The factual result of a route attempt: succeeded with a usable provider result, rejected by the provider, failed without a usable result, or cancelled because the caller disconnected. It is independent of whether routing continued to another model deployment.
+_Avoid_: routing outcome, retry decision, fallback result
+
+**Route Attempt Error Class**:
+A safe, bounded classification of why a route attempt was rejected, failed, or cancelled. The canonical classes are `provider_rejected`, `rate_limited`, `provider_unavailable`, `timeout`, `transport_error`, `invalid_response`, `stream_interrupted`, `caller_disconnected`, and `unknown`; the class excludes raw upstream error messages and is absent when the attempt succeeds.
+_Avoid_: provider error message, exception, error detail
+
+**Route Attempt Latency**:
+The complete elapsed lifetime of a route attempt, from immediately before its upstream request starts until it succeeds, is rejected, fails, or is cancelled. For a streaming attempt it ends with normal stream completion, upstream interruption, or caller disconnect, not with the first chunk.
+_Avoid_: time to first byte, time to first chunk, request latency
+
+**Route Attempt Order**:
+The contiguous, one-based sequence of actual upstream requests within one caller request. Candidate model deployments that never start an upstream request do not consume an order value.
+_Avoid_: retry count, timestamp order, insertion order
+
+**Route Attempt Completeness**:
+Whether a Request Log contains the complete Route Attempt Log sequence for its caller request, including a complete empty sequence when routing ended before any upstream request. Request Logs created before route attempt recording are explicitly incomplete rather than being treated as requests with no attempts.
+_Avoid_: attempt availability, empty attempts, backfill status
 
 **Chat Completion**:
 The only OpenAI-compatible inference operation supported by the MVP. It includes both streaming and non-streaming responses.

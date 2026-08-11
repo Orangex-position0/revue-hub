@@ -3,10 +3,12 @@ use std::{pin::Pin, time::Instant};
 use bytes::Bytes;
 use futures_util::Stream;
 use serde_json::Value;
+use time::OffsetDateTime;
 
 use crate::proxy::{
-    LogBase, LogContext, LogRecord, ProviderResult, ProxyError, ProxyState, StreamChatInput,
-    authenticate, deployments, error_body, forward, model_id, record_failure, record_later,
+    LogBase, LogContext, LogRecord, ProviderResult, ProxyError, ProxyState, RouteAttemptRecord,
+    StreamChatInput, authenticate, deployments, elapsed_ms, error_body, forward, model_id,
+    provider_api_key, record_failure, record_failure_with_attempts, record_later,
     require_key_rate_limit, require_key_token_limits, require_model_access, stream_chat,
 };
 
@@ -211,78 +213,21 @@ pub(crate) async fn execute(
 
     let mut fallback_used = false;
     let mut last_error = None;
+    let mut attempts: Vec<RouteAttemptRecord> = Vec::new();
     for (index, deployment) in deployments.iter().enumerate() {
-        let attempt_count = index as i32 + 1;
         request["model"] = Value::String(deployment.upstream_model_name.clone());
-        match forward(
-            &state.client,
-            state.secret_resolver.as_ref(),
-            deployment,
-            &request,
-        )
-        .await
-        {
-            Ok(ProviderResult::Success { status, body }) => {
-                record_later(LogRecord::success(
-                    LogBase::new(
-                        log_context.clone(),
-                        Some(key.id),
-                        Some(model_id),
-                        Some(model_name),
-                        status,
-                        started.elapsed(),
-                        fallback_used,
-                    ),
-                    attempt_count,
-                    if fallback_used {
-                        "fallback_success"
-                    } else {
-                        "primary_success"
-                    },
-                    deployment,
-                    &body,
-                ));
-                return Ok(ChatCompletionResult::Json {
-                    status,
-                    body,
-                    trace_id,
-                });
-            }
-            Ok(ProviderResult::CallerError { status }) => {
-                record_failure(
-                    LogBase::new(
-                        log_context.clone(),
-                        Some(key.id),
-                        Some(model_id),
-                        Some(model_name),
-                        status,
-                        started.elapsed(),
-                        fallback_used,
-                    )
-                    .with_routing(
-                        attempt_count,
-                        if fallback_used {
-                            "fallback_success"
-                        } else {
-                            "primary_success"
-                        },
-                    ),
-                    Some(deployment),
-                    "provider_error",
-                );
-                return Ok(ChatCompletionResult::Json {
-                    status,
-                    body: error_body("provider_error"),
-                    trace_id,
-                });
-            }
+        let api_key = match provider_api_key(&state, deployment) {
+            Ok(api_key) => api_key,
             Err(error) => {
-                if error.fallbackable && index + 1 < deployments.len() {
-                    last_error = Some(error);
-                    fallback_used = true;
-                    continue;
+                if let Some(last_attempt) = attempts.last_mut() {
+                    last_attempt.mark_not_followed();
                 }
-                record_failure(
+                let routing_outcome = if attempts.is_empty() {
+                    "not_routed"
+                } else {
+                    "all_attempts_failed"
+                };
+                record_failure_with_attempts(
                     LogBase::new(
                         log_context.clone(),
                         Some(key.id),
@@ -292,20 +237,119 @@ pub(crate) async fn execute(
                         started.elapsed(),
                         fallback_used,
                     )
-                    .with_routing(
-                        if error.code == "provider_api_key_missing" {
-                            attempt_count - 1
+                    .with_routing(attempts.len() as i32, routing_outcome),
+                    None,
+                    error.code,
+                    attempts,
+                );
+                return Err(ProxyError::gateway(error.code).with_trace_id(trace_id));
+            }
+        };
+        let attempt_order = attempts.len().min(i32::MAX as usize) as i32 + 1;
+        let attempt_started_at = OffsetDateTime::now_utc();
+        let attempt_started = Instant::now();
+        match forward(&state.client, &api_key, deployment, &request).await {
+            Ok(ProviderResult::Success { status, body }) => {
+                attempts.push(RouteAttemptRecord::succeeded(
+                    attempt_order,
+                    deployment,
+                    attempt_started_at,
+                    elapsed_ms(attempt_started),
+                    status,
+                ));
+                record_later(
+                    LogRecord::success(
+                        LogBase::new(
+                            log_context.clone(),
+                            Some(key.id),
+                            Some(model_id),
+                            Some(model_name),
+                            status,
+                            started.elapsed(),
+                            fallback_used,
+                        ),
+                        attempt_order,
+                        if fallback_used {
+                            "fallback_success"
                         } else {
-                            attempt_count
+                            "primary_success"
                         },
-                        if error.code == "provider_api_key_missing" {
-                            "not_routed"
+                        deployment,
+                        &body,
+                    )
+                    .with_attempts(attempts),
+                );
+                return Ok(ChatCompletionResult::Json {
+                    status,
+                    body,
+                    trace_id,
+                });
+            }
+            Ok(ProviderResult::CallerError { status }) => {
+                attempts.push(RouteAttemptRecord::rejected(
+                    attempt_order,
+                    deployment,
+                    attempt_started_at,
+                    elapsed_ms(attempt_started),
+                    status,
+                ));
+                record_failure_with_attempts(
+                    LogBase::new(
+                        log_context.clone(),
+                        Some(key.id),
+                        Some(model_id),
+                        Some(model_name),
+                        status,
+                        started.elapsed(),
+                        fallback_used,
+                    )
+                    .with_routing(
+                        attempt_order,
+                        if fallback_used {
+                            "fallback_success"
                         } else {
-                            "all_attempts_failed"
+                            "primary_success"
                         },
                     ),
                     Some(deployment),
+                    "provider_error",
+                    attempts,
+                );
+                return Ok(ChatCompletionResult::Json {
+                    status,
+                    body: error_body("provider_error"),
+                    trace_id,
+                });
+            }
+            Err(error) => {
+                let next_attempt_followed = error.fallbackable && index + 1 < deployments.len();
+                attempts.push(RouteAttemptRecord::failed(
+                    attempt_order,
+                    deployment,
+                    attempt_started_at,
+                    elapsed_ms(attempt_started),
+                    &error,
+                    next_attempt_followed,
+                ));
+                if next_attempt_followed {
+                    last_error = Some(error);
+                    fallback_used = true;
+                    continue;
+                }
+                record_failure_with_attempts(
+                    LogBase::new(
+                        log_context.clone(),
+                        Some(key.id),
+                        Some(model_id),
+                        Some(model_name),
+                        error.log_status(),
+                        started.elapsed(),
+                        fallback_used,
+                    )
+                    .with_routing(attempt_order, "all_attempts_failed"),
+                    Some(deployment),
                     error.code,
+                    attempts,
                 );
                 return Err(ProxyError::gateway(error.code).with_trace_id(trace_id));
             }
@@ -313,8 +357,8 @@ pub(crate) async fn execute(
     }
 
     let error = last_error.unwrap_or(ProxyError::gateway("provider_unavailable"));
-    let attempt_count = deployments.len() as i32;
-    record_failure(
+    let attempt_count = attempts.len().min(i32::MAX as usize) as i32;
+    record_failure_with_attempts(
         LogBase::new(
             log_context,
             Some(key.id),
@@ -327,6 +371,7 @@ pub(crate) async fn execute(
         .with_routing(attempt_count, "all_attempts_failed"),
         deployments.last(),
         error.code,
+        attempts,
     );
     Err(ProxyError::gateway(error.code).with_trace_id(trace_id))
 }

@@ -6,7 +6,12 @@ import { ResourceTable } from '../components/ResourceTable'
 import { StatusBadge } from '../components/StatusBadge'
 import { getRequestLogByTrace, getRequestLogs } from '../features/admin/api'
 import { bool, dateTime, number, text } from '../features/admin/format'
-import type { RequestLog, RequestLogPage, RequestLogQuery } from '../features/admin/types'
+import type {
+  RequestLog,
+  RequestLogDetail as RequestLogDetailData,
+  RequestLogPage,
+  RequestLogQuery,
+} from '../features/admin/types'
 import { HttpError } from '../lib/http/api'
 
 interface RequestLogsPageProps {
@@ -22,7 +27,7 @@ export function RequestLogsPage({ onUnauthorized }: RequestLogsPageProps) {
   const [draftFilters, setDraftFilters] = useState<RequestLogQuery>(defaultFilters)
   const [appliedFilters, setAppliedFilters] = useState<RequestLogQuery>(defaultFilters)
   const [page, setPage] = useState<RequestLogPage | null>(null)
-  const [selected, setSelected] = useState<RequestLog | null>(null)
+  const [selected, setSelected] = useState<RequestLogDetailData | null>(null)
   const [traceId, setTraceId] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
@@ -49,6 +54,21 @@ export function RequestLogsPage({ onUnauthorized }: RequestLogsPageProps) {
     { key: 'model', header: 'Model', render: (row: RequestLog) => text(row.model_name) },
     { key: 'provider', header: 'Provider', render: (row: RequestLog) => text(row.provider_name) },
     {
+      key: 'outcome',
+      header: 'Outcome',
+      render: (row: RequestLog) =>
+        row.stream_outcome ? (
+          <div>
+            <StatusBadge tone={row.stream_outcome === 'completed' ? 'good' : 'warn'}>
+              {row.stream_outcome}
+            </StatusBadge>
+            {row.stream_interruption_class ? <span> {row.stream_interruption_class}</span> : null}
+          </div>
+        ) : (
+          text(null)
+        ),
+    },
+    {
       key: 'status',
       header: 'Status',
       render: (row: RequestLog) => (
@@ -72,7 +92,7 @@ export function RequestLogsPage({ onUnauthorized }: RequestLogsPageProps) {
         <button
           aria-label={`View request log ${row.trace_id ?? row.id}`}
           className="text-button compact"
-          onClick={() => setSelected(row)}
+          onClick={() => void openDetail(row)}
           type="button"
         >
           View
@@ -80,6 +100,19 @@ export function RequestLogsPage({ onUnauthorized }: RequestLogsPageProps) {
       ),
     },
   ]
+
+  async function openDetail(row: RequestLog) {
+    if (!row.trace_id) {
+      setError('This request log does not have a trace ID.')
+      return
+    }
+    setError(null)
+    try {
+      setSelected(await getRequestLogByTrace(row.trace_id))
+    } catch (detailError) {
+      handleError(detailError, onUnauthorized, setError)
+    }
+  }
 
   async function lookupTrace() {
     if (!traceId.trim()) {
@@ -201,6 +234,42 @@ export function RequestLogsPage({ onUnauthorized }: RequestLogsPageProps) {
             <option value="false">No</option>
           </select>
         </label>
+        <label className="field">
+          <span>Stream outcome</span>
+          <select
+            aria-label="Stream outcome"
+            value={draftFilters.stream_outcome ?? ''}
+            onChange={(event) =>
+              setDraftFilters((current) => ({
+                ...current,
+                stream_outcome: event.target.value,
+              }))
+            }
+          >
+            <option value="">Any</option>
+            <option value="completed">Completed</option>
+            <option value="failed">Failed</option>
+            <option value="interrupted">Interrupted</option>
+          </select>
+        </label>
+        <label className="field">
+          <span>Interruption class</span>
+          <select
+            aria-label="Interruption class"
+            value={draftFilters.stream_interruption_class ?? ''}
+            onChange={(event) =>
+              setDraftFilters((current) => ({
+                ...current,
+                stream_interruption_class: event.target.value,
+              }))
+            }
+          >
+            <option value="">Any</option>
+            <option value="upstream_before_first_chunk">Upstream before first chunk</option>
+            <option value="upstream_after_first_chunk">Upstream after first chunk</option>
+            <option value="caller_disconnected">Caller disconnected</option>
+          </select>
+        </label>
         <label className="field short">
           <span>Limit</span>
           <select
@@ -298,7 +367,7 @@ function Field({ label, name, onChange, type = 'text', value }: FieldProps) {
   )
 }
 
-function RequestLogDetail({ log, onClose }: { log: RequestLog; onClose: () => void }) {
+function RequestLogDetail({ log, onClose }: { log: RequestLogDetailData; onClose: () => void }) {
   return (
     <aside aria-label="Request log detail" className="detail-panel">
       <div className="detail-header">
@@ -315,7 +384,10 @@ function RequestLogDetail({ log, onClose }: { log: RequestLog; onClose: () => vo
         <Detail label="Model ID" value={log.model_id} />
         <Detail label="Provider" value={log.provider_name} />
         <Detail label="Provider ID" value={log.provider_id} />
+        <Detail label="Model deployment ID" value={log.model_deployment_id} />
         <Detail label="Status" value={log.status_code} />
+        <Detail label="Stream outcome" value={log.stream_outcome} />
+        <Detail label="Interruption class" value={log.stream_interruption_class} />
         <Detail label="Error code" value={log.error_code} />
         <Detail label="Error message" value={log.error_message} />
         <Detail label="Latency" value={`${number(log.latency_ms)} ms`} />
@@ -328,6 +400,49 @@ function RequestLogDetail({ log, onClose }: { log: RequestLog; onClose: () => vo
         <Detail label="Total tokens" value={log.total_tokens} />
         <Detail label="Created" value={dateTime(log.created_at)} />
       </dl>
+      <section className="route-attempts">
+        <h3>Route attempts</h3>
+        {!log.route_attempts_complete ? (
+          <p className="table-note">Attempt details were not recorded.</p>
+        ) : log.route_attempts.length === 0 ? (
+          <p className="table-note">No provider attempt was started.</p>
+        ) : (
+          <div className="table-scroll">
+            <table aria-label="Route attempts" className="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">#</th>
+                  <th scope="col">Provider</th>
+                  <th scope="col">Upstream model</th>
+                  <th scope="col">Outcome</th>
+                  <th scope="col">Error class</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Latency</th>
+                  <th scope="col">Continued</th>
+                </tr>
+              </thead>
+              <tbody>
+                {log.route_attempts.map((attempt) => (
+                  <tr key={attempt.id}>
+                    <td>{attempt.attempt_order}</td>
+                    <td>{attempt.provider_name}</td>
+                    <td>{attempt.upstream_model_name}</td>
+                    <td>
+                      <StatusBadge tone={attempt.outcome === 'succeeded' ? 'good' : 'warn'}>
+                        {attempt.outcome}
+                      </StatusBadge>
+                    </td>
+                    <td>{text(attempt.error_class)}</td>
+                    <td>{text(attempt.upstream_status_code)}</td>
+                    <td>{number(attempt.latency_ms)} ms</td>
+                    <td>{bool(attempt.next_attempt_followed)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </aside>
   )
 }

@@ -221,8 +221,11 @@ async fn list_request_logs(
         r#"
         select
             l.id, l.trace_id, l.virtual_key_id, l.model_id, l.model_name,
-            l.provider_id, p.name as provider_name, l.status_code, l.latency_ms,
+            l.provider_id, p.name as provider_name, l.model_deployment_id,
+            l.status_code, l.latency_ms,
             l.fallback_used, l.is_streaming, l.attempt_count, l.routing_outcome,
+            l.route_attempts_complete,
+            l.stream_outcome, l.stream_interruption_class,
             l.error_code, l.error_message,
             l.prompt_tokens, l.completion_tokens, l.total_tokens, l.created_at
         from request_logs l
@@ -250,16 +253,19 @@ async fn get_request_log_by_trace(
     State(state): State<AdminState>,
     Path(trace_id): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<RequestLog>, AdminError> {
+) -> Result<Json<RequestLogDetail>, AdminError> {
     authorize_read(&state, &headers).await?;
     let trace_id = Uuid::parse_str(&trace_id).map_err(|_| AdminError::InvalidInput)?;
 
-    let row = sqlx::query_as(
+    let row: RequestLog = sqlx::query_as(
         r#"
         select
             l.id, l.trace_id, l.virtual_key_id, l.model_id, l.model_name,
-            l.provider_id, p.name as provider_name, l.status_code, l.latency_ms,
+            l.provider_id, p.name as provider_name, l.model_deployment_id,
+            l.status_code, l.latency_ms,
             l.fallback_used, l.is_streaming, l.attempt_count, l.routing_outcome,
+            l.route_attempts_complete,
+            l.stream_outcome, l.stream_interruption_class,
             l.error_code, l.error_message,
             l.prompt_tokens, l.completion_tokens, l.total_tokens, l.created_at
         from request_logs l
@@ -272,7 +278,25 @@ async fn get_request_log_by_trace(
     .await?
     .ok_or(AdminError::NotFound)?;
 
-    Ok(Json(row))
+    let route_attempts = sqlx::query_as(
+        r#"
+        select
+            id, attempt_order, provider_id, provider_name, model_deployment_id,
+            upstream_model_name, started_at, latency_ms, outcome, error_class,
+            upstream_status_code, next_attempt_followed
+        from route_attempt_logs
+        where request_log_id = $1
+        order by attempt_order
+        "#,
+    )
+    .bind(row.id)
+    .fetch_all(&state.pool)
+    .await?;
+
+    Ok(Json(RequestLogDetail {
+        log: row,
+        route_attempts,
+    }))
 }
 
 fn append_request_log_filters(query: &mut QueryBuilder<'_, Postgres>, filters: &RequestLogFilters) {
@@ -318,6 +342,18 @@ fn append_request_log_filters(query: &mut QueryBuilder<'_, Postgres>, filters: &
         push_request_log_filter_prefix(query, &mut has_filter);
         query.push("l.error_code = ").push_bind(error_code.clone());
     }
+    if let Some(stream_outcome) = &filters.stream_outcome {
+        push_request_log_filter_prefix(query, &mut has_filter);
+        query
+            .push("l.stream_outcome = ")
+            .push_bind(stream_outcome.clone());
+    }
+    if let Some(stream_interruption_class) = &filters.stream_interruption_class {
+        push_request_log_filter_prefix(query, &mut has_filter);
+        query
+            .push("l.stream_interruption_class = ")
+            .push_bind(stream_interruption_class.clone());
+    }
     if let Some(has_error) = filters.has_error {
         push_request_log_filter_prefix(query, &mut has_filter);
         if has_error {
@@ -356,7 +392,7 @@ async fn metrics(
         StatusCode::OK,
         [("content-type", "text/plain; version=0.0.4")],
         format!(
-            "revue_hub_requests_total {}\nrevue_hub_latency_ms_avg {}\nrevue_hub_errors_total {}\nrevue_hub_error_rate {}\nrevue_hub_fallbacks_total {}\nrevue_hub_prompt_tokens_total {}\nrevue_hub_completion_tokens_total {}\nrevue_hub_tokens_total {}\n",
+            "revue_hub_requests_total {}\nrevue_hub_latency_ms_avg {}\nrevue_hub_errors_total {}\nrevue_hub_error_rate {}\nrevue_hub_fallbacks_total {}\nrevue_hub_prompt_tokens_total {}\nrevue_hub_completion_tokens_total {}\nrevue_hub_tokens_total {}\nrevue_hub_log_persistence_failures_total {}\n",
             dashboard.request_count,
             dashboard.avg_latency_ms,
             dashboard.error_count,
@@ -364,7 +400,8 @@ async fn metrics(
             dashboard.fallback_count,
             dashboard.prompt_tokens,
             dashboard.completion_tokens,
-            dashboard.total_tokens
+            dashboard.total_tokens,
+            crate::proxy::log_persistence_failure_count()
         ),
     ))
 }
@@ -1175,12 +1212,16 @@ struct RequestLog {
     model_name: Option<String>,
     provider_id: Option<Uuid>,
     provider_name: Option<String>,
+    model_deployment_id: Option<Uuid>,
     status_code: i32,
     latency_ms: i32,
     fallback_used: bool,
     is_streaming: bool,
     attempt_count: i32,
     routing_outcome: String,
+    route_attempts_complete: bool,
+    stream_outcome: Option<String>,
+    stream_interruption_class: Option<String>,
     error_code: Option<String>,
     error_message: Option<String>,
     prompt_tokens: Option<i32>,
@@ -1188,6 +1229,30 @@ struct RequestLog {
     total_tokens: Option<i32>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+struct RouteAttemptLog {
+    id: Uuid,
+    attempt_order: i32,
+    provider_id: Option<Uuid>,
+    provider_name: String,
+    model_deployment_id: Option<Uuid>,
+    upstream_model_name: String,
+    #[serde(with = "time::serde::rfc3339")]
+    started_at: OffsetDateTime,
+    latency_ms: i32,
+    outcome: String,
+    error_class: Option<String>,
+    upstream_status_code: Option<i32>,
+    next_attempt_followed: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct RequestLogDetail {
+    #[serde(flatten)]
+    log: RequestLog,
+    route_attempts: Vec<RouteAttemptLog>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1213,6 +1278,8 @@ struct RequestLogQuery {
     status_max: Option<String>,
     error_code: Option<String>,
     has_error: Option<String>,
+    stream_outcome: Option<String>,
+    stream_interruption_class: Option<String>,
 }
 
 struct RequestLogFilters {
@@ -1229,6 +1296,8 @@ struct RequestLogFilters {
     status_max: Option<i32>,
     error_code: Option<String>,
     has_error: Option<bool>,
+    stream_outcome: Option<String>,
+    stream_interruption_class: Option<String>,
 }
 
 impl TryFrom<RequestLogQuery> for RequestLogFilters {
@@ -1258,7 +1327,30 @@ impl TryFrom<RequestLogQuery> for RequestLogFilters {
             status_max: parse_optional_status(query.status_max.as_deref())?,
             error_code: query.error_code,
             has_error: parse_optional_bool(query.has_error.as_deref())?,
+            stream_outcome: parse_optional_choice(
+                query.stream_outcome,
+                &["completed", "failed", "interrupted"],
+            )?,
+            stream_interruption_class: parse_optional_choice(
+                query.stream_interruption_class,
+                &[
+                    "upstream_before_first_chunk",
+                    "upstream_after_first_chunk",
+                    "caller_disconnected",
+                ],
+            )?,
         })
+    }
+}
+
+fn parse_optional_choice(
+    value: Option<String>,
+    allowed: &[&str],
+) -> Result<Option<String>, AdminError> {
+    match value {
+        Some(value) if allowed.contains(&value.as_str()) => Ok(Some(value)),
+        Some(_) => Err(AdminError::InvalidInput),
+        None => Ok(None),
     }
 }
 
@@ -2378,6 +2470,36 @@ mod tests {
         )
         .await;
 
+        sqlx::query(
+            "update request_logs set route_attempts_complete = true, attempt_count = 2, fallback_used = true, provider_id = $2 where id = $1",
+        )
+        .bind(middle)
+        .bind(provider_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            insert into route_attempt_logs (
+                id, request_log_id, attempt_order, provider_id, provider_name,
+                upstream_model_name, started_at, latency_ms, outcome, error_class,
+                upstream_status_code, next_attempt_followed
+            )
+            values
+                ($1, $2, 1, $3, 'primary-provider', 'upstream-primary', $4, 25, 'failed', 'provider_unavailable', 503, true),
+                ($5, $2, 2, $3, 'fallback-provider', 'upstream-fallback', $6, 18, 'succeeded', null, 200, false)
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(middle)
+        .bind(provider_id)
+        .bind(OffsetDateTime::from_unix_timestamp(1_800_000_001).unwrap())
+        .bind(Uuid::now_v7())
+        .bind(OffsetDateTime::from_unix_timestamp(1_800_000_002).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+
         let page = get_json(app.clone(), "/admin/api/request-logs?limit=1&offset=1").await;
         assert_eq!(page["limit"], 1);
         assert_eq!(page["offset"], 1);
@@ -2393,8 +2515,10 @@ mod tests {
         let trace_id = page["data"][0]["trace_id"].as_str().unwrap();
         Uuid::parse_str(trace_id).unwrap();
         assert_eq!(page["data"][0]["is_streaming"], false);
-        assert_eq!(page["data"][0]["attempt_count"], 1);
+        assert_eq!(page["data"][0]["attempt_count"], 2);
         assert_eq!(page["data"][0]["routing_outcome"], "primary_success");
+        assert_eq!(page["data"][0]["route_attempts_complete"], true);
+        assert!(page["data"][0].get("route_attempts").is_none());
 
         let trace_log = get_json(
             app.clone(),
@@ -2404,6 +2528,23 @@ mod tests {
         assert_eq!(trace_log["id"], middle.to_string());
         assert_eq!(trace_log["trace_id"], trace_id);
         assert_eq!(trace_log["provider_name"], "pagination-provider");
+        assert_eq!(trace_log["route_attempts"].as_array().unwrap().len(), 2);
+        assert_eq!(trace_log["route_attempts"][0]["attempt_order"], 1);
+        assert_eq!(trace_log["route_attempts"][0]["outcome"], "failed");
+        assert_eq!(
+            trace_log["route_attempts"][0]["error_class"],
+            "provider_unavailable"
+        );
+        assert_eq!(
+            trace_log["route_attempts"][0]["next_attempt_followed"],
+            true
+        );
+        assert_eq!(trace_log["route_attempts"][1]["attempt_order"], 2);
+        assert_eq!(
+            trace_log["route_attempts"][1]["provider_name"],
+            "fallback-provider"
+        );
+        assert_eq!(trace_log["route_attempts"][1]["outcome"], "succeeded");
         assert_eq!(
             get_status(
                 app.clone(),
@@ -2449,6 +2590,13 @@ mod tests {
             },
         )
         .await;
+        sqlx::query(
+            "update request_logs set stream_outcome = 'interrupted', stream_interruption_class = 'caller_disconnected' where id = $1",
+        )
+        .bind(matching)
+        .execute(&pool)
+        .await
+        .unwrap();
         insert_request_log(
             &pool,
             TestRequestLog {
@@ -2467,13 +2615,18 @@ mod tests {
         let page = get_json(
             app.clone(),
             &format!(
-                "/admin/api/request-logs?created_from=2027-01-15T08:00:00Z&created_to=2027-01-15T08:00:20Z&virtual_key_id={virtual_key_id}&provider_id={provider_id}&model_id={model_id}&model_name=filter-model&status_code=429&status_min=400&status_max=499&error_code=budget_exhausted&has_error=true"
+                "/admin/api/request-logs?created_from=2027-01-15T08:00:00Z&created_to=2027-01-15T08:00:20Z&virtual_key_id={virtual_key_id}&provider_id={provider_id}&model_id={model_id}&model_name=filter-model&status_code=429&status_min=400&status_max=499&error_code=budget_exhausted&has_error=true&stream_outcome=interrupted&stream_interruption_class=caller_disconnected"
             ),
         )
         .await;
 
         assert_eq!(page["total"], 1);
         assert_eq!(page["data"][0]["id"], matching.to_string());
+        assert_eq!(page["data"][0]["stream_outcome"], "interrupted");
+        assert_eq!(
+            page["data"][0]["stream_interruption_class"],
+            "caller_disconnected"
+        );
         assert!(page["data"][0].get("plaintext_key").is_none());
         assert!(page["data"][0].get("key_hash").is_none());
         assert!(page["data"][0].get("api_key_env_var").is_none());
@@ -2510,8 +2663,56 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            get_status(app, "/admin/api/request-logs?virtual_key_id=not-a-uuid").await,
+            get_status(
+                app.clone(),
+                "/admin/api/request-logs?virtual_key_id=not-a-uuid"
+            )
+            .await,
             StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get_status(
+                app.clone(),
+                "/admin/api/request-logs?stream_outcome=unknown"
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get_status(
+                app,
+                "/admin/api/request-logs?stream_interruption_class=network"
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn request_log_filters_parse_stream_terminal_fields() {
+        let filters = RequestLogFilters::try_from(RequestLogQuery {
+            limit: None,
+            offset: None,
+            created_from: None,
+            created_to: None,
+            virtual_key_id: None,
+            provider_id: None,
+            model_id: None,
+            model_name: None,
+            status_code: None,
+            status_min: None,
+            status_max: None,
+            error_code: None,
+            has_error: None,
+            stream_outcome: Some("interrupted".to_owned()),
+            stream_interruption_class: Some("caller_disconnected".to_owned()),
+        })
+        .unwrap();
+
+        assert_eq!(filters.stream_outcome.as_deref(), Some("interrupted"));
+        assert_eq!(
+            filters.stream_interruption_class.as_deref(),
+            Some("caller_disconnected")
         );
     }
 

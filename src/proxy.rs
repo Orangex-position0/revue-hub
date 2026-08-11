@@ -1,6 +1,11 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -12,7 +17,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -25,6 +30,8 @@ use crate::config::{KeyCacheConfig, KeyCacheMode, RateLimitConfig, RateLimitMode
 
 type SecretResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 const TRACE_ID_HEADER: &str = "x-revue-trace-id";
+const MAX_PENDING_SSE_EVENT_BYTES: usize = 1024 * 1024;
+static LOG_PERSISTENCE_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 pub(crate) struct ProxyState {
@@ -184,31 +191,43 @@ pub(crate) async fn stream_chat(
     };
     let mut fallback_used = false;
     let mut last_error = None;
-    for (index, deployment) in deployments.iter().enumerate() {
-        let attempt_count = index as i32 + 1;
+    let mut attempts: Vec<RouteAttemptRecord> = Vec::new();
+    'deployments: for (index, deployment) in deployments.iter().enumerate() {
         request["model"] = Value::String(deployment.upstream_model_name.clone());
-        match forward_stream(
-            &state.client,
-            state.secret_resolver.as_ref(),
-            deployment,
-            &request,
-        )
-        .await
-        {
-            Ok(ProviderStreamResult::Success { status, response }) => {
-                let mut stream = response.bytes_stream();
-                let first_chunk = match stream.next().await {
-                    Some(Ok(bytes)) => bytes,
-                    Some(Err(error)) => {
-                        tracing::warn!(%error, "streaming upstream failed before first chunk");
-                        last_error = Some(ProxyError::fallbackable_gateway("provider_unreachable"));
-                        if index + 1 < deployments.len() {
-                            fallback_used = true;
-                        }
-                        continue;
-                    }
-                    None => Bytes::new(),
+        let api_key = match provider_api_key(&state, deployment) {
+            Ok(api_key) => api_key,
+            Err(error) => {
+                if let Some(last_attempt) = attempts.last_mut() {
+                    last_attempt.next_attempt_followed = false;
+                }
+                let routing_outcome = if attempts.is_empty() {
+                    "not_routed"
+                } else {
+                    "all_attempts_failed"
                 };
+                record_failure_with_attempts(
+                    LogBase::new(
+                        log_context.clone(),
+                        Some(key_id),
+                        Some(model_id),
+                        Some(model_name),
+                        error.log_status(),
+                        started.elapsed(),
+                        fallback_used,
+                    )
+                    .with_routing(attempts.len() as i32, routing_outcome),
+                    None,
+                    error.code,
+                    attempts,
+                );
+                return Err(ProxyError::gateway(error.code).with_trace_id(trace_id));
+            }
+        };
+        let attempt_order = attempts.len().min(i32::MAX as usize) as i32 + 1;
+        let attempt_started_at = OffsetDateTime::now_utc();
+        let attempt_started = Instant::now();
+        match forward_stream(&state.client, &api_key, deployment, &request).await {
+            Ok(ProviderStreamResult::Success { status, response }) => {
                 let record = StreamLogRecord {
                     pool: state.pool.clone(),
                     started,
@@ -216,46 +235,63 @@ pub(crate) async fn stream_chat(
                         log_context.clone(),
                         Some(key_id),
                         Some(model_id),
-                        Some(model_name),
+                        Some(model_name.clone()),
                         status,
                         started.elapsed(),
                         fallback_used,
                     )
                     .with_routing(
-                        attempt_count,
+                        attempt_order,
                         if fallback_used {
                             "fallback_success"
                         } else {
                             "primary_success"
                         },
                     ),
-                    provider_id: deployment.provider_id,
-                    deployment_id: deployment.id,
+                    deployment: deployment.clone(),
+                    attempt_started_at,
+                    attempt_started,
+                    attempts: std::mem::take(&mut attempts),
                 };
-                let stream = Box::pin(async_stream::stream! {
-                    let mut interrupted = false;
-                    let mut usage = Usage::default();
-                    if !first_chunk.is_empty() {
-                        usage.merge_sse_bytes(&first_chunk);
-                        yield Ok::<Bytes, std::io::Error>(first_chunk);
-                    }
-                    while let Some(chunk) = stream.next().await {
-                        match chunk {
-                            Ok(bytes) => {
-                                usage.merge_sse_bytes(&bytes);
-                                yield Ok::<Bytes, std::io::Error>(bytes);
+                let mut pre_first_chunk = PreFirstChunkGuard::new(record);
+                let mut stream = response.bytes_stream();
+                let first_chunk = loop {
+                    match stream.next().await {
+                        Some(Ok(bytes)) if bytes.is_empty() => continue,
+                        Some(Ok(bytes)) => break bytes,
+                        Some(Err(error)) => {
+                            tracing::warn!(%error, "streaming upstream failed before first chunk");
+                            let next_attempt_followed = index + 1 < deployments.len();
+                            let (updated_attempts, proxy_error) = pre_first_failure(
+                                &mut pre_first_chunk,
+                                "upstream_read_failed",
+                                next_attempt_followed,
+                            );
+                            attempts = updated_attempts;
+                            last_error = Some(proxy_error);
+                            if next_attempt_followed {
+                                fallback_used = true;
                             }
-                            Err(error) => {
-                                interrupted = true;
-                                tracing::warn!(%error, "streaming upstream interrupted");
-                                break;
+                            continue 'deployments;
+                        }
+                        None => {
+                            let next_attempt_followed = index + 1 < deployments.len();
+                            let (updated_attempts, proxy_error) = pre_first_failure(
+                                &mut pre_first_chunk,
+                                "upstream_empty_stream",
+                                next_attempt_followed,
+                            );
+                            attempts = updated_attempts;
+                            last_error = Some(proxy_error);
+                            if next_attempt_followed {
+                                fallback_used = true;
                             }
+                            continue 'deployments;
                         }
                     }
-                    tokio::spawn(async move {
-                        record.insert(interrupted, usage).await;
-                    });
-                });
+                };
+                let record = pre_first_chunk.disarm();
+                let stream = Box::pin(StreamLogGuard::new(stream, first_chunk, record));
                 return Ok(
                     crate::usecases::chat_completion::ChatCompletionResult::Stream {
                         status,
@@ -265,7 +301,14 @@ pub(crate) async fn stream_chat(
                 );
             }
             Ok(ProviderStreamResult::CallerError { status }) => {
-                record_failure(
+                attempts.push(RouteAttemptRecord::rejected(
+                    attempt_order,
+                    deployment,
+                    attempt_started_at,
+                    elapsed_ms(attempt_started),
+                    status,
+                ));
+                record_failure_with_attempts(
                     LogBase::new(
                         log_context.clone(),
                         Some(key_id),
@@ -276,7 +319,7 @@ pub(crate) async fn stream_chat(
                         fallback_used,
                     )
                     .with_routing(
-                        attempt_count,
+                        attempt_order,
                         if fallback_used {
                             "fallback_success"
                         } else {
@@ -285,6 +328,7 @@ pub(crate) async fn stream_chat(
                     ),
                     Some(deployment),
                     "provider_error",
+                    attempts,
                 );
                 return Ok(
                     crate::usecases::chat_completion::ChatCompletionResult::Json {
@@ -295,12 +339,21 @@ pub(crate) async fn stream_chat(
                 );
             }
             Err(error) => {
-                if error.fallbackable && index + 1 < deployments.len() {
+                let next_attempt_followed = error.fallbackable && index + 1 < deployments.len();
+                attempts.push(RouteAttemptRecord::failed(
+                    attempt_order,
+                    deployment,
+                    attempt_started_at,
+                    elapsed_ms(attempt_started),
+                    &error,
+                    next_attempt_followed,
+                ));
+                if next_attempt_followed {
                     last_error = Some(error);
                     fallback_used = true;
                     continue;
                 }
-                record_failure(
+                record_failure_with_attempts(
                     LogBase::new(
                         log_context.clone(),
                         Some(key_id),
@@ -310,20 +363,10 @@ pub(crate) async fn stream_chat(
                         started.elapsed(),
                         fallback_used,
                     )
-                    .with_routing(
-                        if error.code == "provider_api_key_missing" {
-                            attempt_count - 1
-                        } else {
-                            attempt_count
-                        },
-                        if error.code == "provider_api_key_missing" {
-                            "not_routed"
-                        } else {
-                            "all_attempts_failed"
-                        },
-                    ),
+                    .with_routing(attempt_order, "all_attempts_failed"),
                     Some(deployment),
                     error.code,
+                    attempts,
                 );
                 return Err(ProxyError::gateway(error.code).with_trace_id(trace_id));
             }
@@ -331,8 +374,8 @@ pub(crate) async fn stream_chat(
     }
 
     let error = last_error.unwrap_or(ProxyError::gateway("provider_unavailable"));
-    let attempt_count = deployments.len() as i32;
-    record_failure(
+    let attempt_count = attempts.len().min(i32::MAX as usize) as i32;
+    record_failure_with_attempts(
         LogBase::new(
             log_context,
             Some(key_id),
@@ -345,6 +388,7 @@ pub(crate) async fn stream_chat(
         .with_routing(attempt_count, "all_attempts_failed"),
         deployments.last(),
         error.code,
+        attempts,
     );
     Err(ProxyError::gateway(error.code).with_trace_id(trace_id))
 }
@@ -727,7 +771,8 @@ pub(crate) async fn deployments(
 ) -> Result<Vec<RouteDeployment>, ProxyError> {
     sqlx::query_as(
         r#"
-        select d.id, d.provider_id, d.upstream_model_name, p.base_url, p.api_key_env_var
+        select d.id, d.provider_id, p.name as provider_name, d.upstream_model_name,
+               p.base_url, p.api_key_env_var
         from model_deployments d
         join providers p on p.id = d.provider_id
         where d.model_id = $1 and d.disabled = false and p.disabled = false
@@ -740,14 +785,24 @@ pub(crate) async fn deployments(
     .map_err(Into::into)
 }
 
+pub(crate) fn provider_api_key(
+    state: &ProxyState,
+    deployment: &RouteDeployment,
+) -> Result<String, ProxyError> {
+    (state.secret_resolver)(&deployment.api_key_env_var)
+        .ok_or_else(|| ProxyError::gateway("provider_api_key_missing"))
+}
+
+pub(crate) fn elapsed_ms(started: Instant) -> i32 {
+    started.elapsed().as_millis().min(i32::MAX as u128) as i32
+}
+
 pub(crate) async fn forward(
     client: &Client,
-    secret_resolver: &(dyn Fn(&str) -> Option<String> + Send + Sync),
+    api_key: &str,
     deployment: &RouteDeployment,
     body: &Value,
 ) -> Result<ProviderResult, ProxyError> {
-    let api_key = secret_resolver(&deployment.api_key_env_var)
-        .ok_or_else(|| ProxyError::gateway("provider_api_key_missing"))?;
     let response = client
         .post(format!(
             "{}/chat/completions",
@@ -757,7 +812,13 @@ pub(crate) async fn forward(
         .json(body)
         .send()
         .await
-        .map_err(|_| ProxyError::fallbackable_gateway("provider_unreachable"))?;
+        .map_err(|error| {
+            if error.is_timeout() {
+                ProxyError::fallbackable_gateway("provider_timeout")
+            } else {
+                ProxyError::fallbackable_gateway("provider_unreachable")
+            }
+        })?;
     let status = response.status();
     let body = response
         .json::<Value>()
@@ -775,12 +836,10 @@ pub(crate) async fn forward(
 
 async fn forward_stream(
     client: &Client,
-    secret_resolver: &(dyn Fn(&str) -> Option<String> + Send + Sync),
+    api_key: &str,
     deployment: &RouteDeployment,
     body: &Value,
 ) -> Result<ProviderStreamResult, ProxyError> {
-    let api_key = secret_resolver(&deployment.api_key_env_var)
-        .ok_or_else(|| ProxyError::gateway("provider_api_key_missing"))?;
     let response = client
         .post(format!(
             "{}/chat/completions",
@@ -790,7 +849,13 @@ async fn forward_stream(
         .json(body)
         .send()
         .await
-        .map_err(|_| ProxyError::fallbackable_gateway("provider_unreachable"))?;
+        .map_err(|error| {
+            if error.is_timeout() {
+                ProxyError::fallbackable_gateway("provider_timeout")
+            } else {
+                ProxyError::fallbackable_gateway("provider_unreachable")
+            }
+        })?;
     let status = response.status();
 
     if status.is_success() {
@@ -803,11 +868,25 @@ async fn forward_stream(
 }
 
 pub(crate) fn record_later(record: LogRecord) {
+    let trace_id = record.trace_id;
     tokio::spawn(async move {
-        if let Err(error) = record.insert().await {
-            tracing::warn!(%error, "failed to record request log");
+        if record.insert().await.is_err() {
+            record_persistence_failure(trace_id, "transaction_failed");
         }
     });
+}
+
+pub(crate) fn record_persistence_failure(trace_id: Uuid, storage_error_class: &'static str) {
+    LOG_PERSISTENCE_FAILURES.fetch_add(1, Ordering::Relaxed);
+    tracing::warn!(
+        %trace_id,
+        storage_error_class,
+        "failed to persist request log bundle"
+    );
+}
+
+pub(crate) fn log_persistence_failure_count() -> u64 {
+    LOG_PERSISTENCE_FAILURES.load(Ordering::Relaxed)
 }
 
 pub(crate) fn record_failure(
@@ -815,7 +894,26 @@ pub(crate) fn record_failure(
     deployment: Option<&RouteDeployment>,
     code: &'static str,
 ) {
-    record_later(LogRecord::failure(base, deployment, code));
+    record_failure_with_attempts(base, deployment, code, Vec::new());
+}
+
+pub(crate) fn record_failure_with_attempts(
+    base: LogBase,
+    deployment: Option<&RouteDeployment>,
+    code: &'static str,
+    attempts: Vec<RouteAttemptRecord>,
+) {
+    let is_streaming = base.is_streaming;
+    let record = LogRecord::failure(base, deployment, code).with_attempts(attempts);
+    let record = if is_streaming {
+        record.with_stream_terminal(
+            StreamOutcome::Failed,
+            Some(StreamInterruptionClass::UpstreamBeforeFirstChunk),
+        )
+    } else {
+        record
+    };
+    record_later(record);
 }
 
 fn sha256_hex(input: &[u8]) -> String {
@@ -877,9 +975,12 @@ pub(crate) struct LogRecord {
     is_streaming: bool,
     attempt_count: i32,
     routing_outcome: &'static str,
+    stream_outcome: Option<StreamOutcome>,
+    stream_interruption_class: Option<StreamInterruptionClass>,
     error_code: Option<&'static str>,
     error_message: Option<&'static str>,
     usage: Usage,
+    attempts: Vec<RouteAttemptRecord>,
 }
 
 pub(crate) struct StreamChatInput {
@@ -896,41 +997,322 @@ struct StreamLogRecord {
     pool: PgPool,
     started: Instant,
     base: LogBase,
-    provider_id: Uuid,
-    deployment_id: Uuid,
+    deployment: RouteDeployment,
+    attempt_started_at: OffsetDateTime,
+    attempt_started: Instant,
+    attempts: Vec<RouteAttemptRecord>,
 }
 
 impl StreamLogRecord {
-    async fn insert(mut self, interrupted: bool, usage: Usage) {
-        let code = interrupted.then_some("stream_interrupted");
+    fn into_record(mut self, terminal: StreamTerminal, usage: Usage) -> LogRecord {
         self.base.latency_ms = self.started.elapsed().as_millis().min(i32::MAX as u128) as i32;
-        if let Err(error) = (LogRecord {
+        let attempt_order = self.attempts.len().min(i32::MAX as usize) as i32 + 1;
+        let (attempt, stream_outcome, stream_interruption_class, code) = match terminal {
+            StreamTerminal::Completed => (
+                RouteAttemptRecord::succeeded(
+                    attempt_order,
+                    &self.deployment,
+                    self.attempt_started_at,
+                    elapsed_ms(self.attempt_started),
+                    self.base.status_code,
+                ),
+                StreamOutcome::Completed,
+                None,
+                None,
+            ),
+            StreamTerminal::UpstreamInterrupted { code } => (
+                RouteAttemptRecord::stream_interrupted(
+                    attempt_order,
+                    &self.deployment,
+                    self.attempt_started_at,
+                    elapsed_ms(self.attempt_started),
+                    self.base.status_code,
+                ),
+                StreamOutcome::Interrupted,
+                Some(StreamInterruptionClass::UpstreamAfterFirstChunk),
+                Some(code),
+            ),
+            StreamTerminal::CallerDisconnected => (
+                RouteAttemptRecord::caller_disconnected(
+                    attempt_order,
+                    &self.deployment,
+                    self.attempt_started_at,
+                    elapsed_ms(self.attempt_started),
+                    self.base.status_code,
+                ),
+                StreamOutcome::Interrupted,
+                Some(StreamInterruptionClass::CallerDisconnected),
+                None,
+            ),
+        };
+        self.attempts.push(attempt);
+        (LogRecord {
             pool: self.pool,
             trace_id: self.base.trace_id,
             virtual_key_id: self.base.virtual_key_id,
             model_id: self.base.model_id,
             model_name: self.base.model_name,
-            provider_id: Some(self.provider_id),
-            model_deployment_id: Some(self.deployment_id),
+            provider_id: Some(self.deployment.provider_id),
+            model_deployment_id: Some(self.deployment.id),
             status_code: self.base.status_code,
             latency_ms: self.base.latency_ms,
             fallback_used: self.base.fallback_used,
             is_streaming: self.base.is_streaming,
             attempt_count: self.base.attempt_count,
-            routing_outcome: if interrupted {
-                "stream_interrupted"
-            } else {
-                self.base.routing_outcome
-            },
+            routing_outcome: self.base.routing_outcome,
+            stream_outcome: Some(stream_outcome),
+            stream_interruption_class,
             error_code: code,
             error_message: code,
             usage,
+            attempts: Vec::new(),
         })
-        .insert()
-        .await
-        {
-            tracing::warn!(%error, "failed to record streaming request log");
+        .with_attempts(self.attempts)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StreamTerminal {
+    Completed,
+    UpstreamInterrupted { code: &'static str },
+    CallerDisconnected,
+}
+
+#[derive(Clone, Copy)]
+enum StreamOutcome {
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+impl StreamOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StreamInterruptionClass {
+    UpstreamBeforeFirstChunk,
+    UpstreamAfterFirstChunk,
+    CallerDisconnected,
+}
+
+impl StreamInterruptionClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UpstreamBeforeFirstChunk => "upstream_before_first_chunk",
+            Self::UpstreamAfterFirstChunk => "upstream_after_first_chunk",
+            Self::CallerDisconnected => "caller_disconnected",
+        }
+    }
+}
+
+struct PreFirstChunkGuard {
+    record: Option<StreamLogRecord>,
+}
+
+impl PreFirstChunkGuard {
+    fn new(record: StreamLogRecord) -> Self {
+        Self {
+            record: Some(record),
+        }
+    }
+
+    fn disarm(&mut self) -> StreamLogRecord {
+        self.record
+            .take()
+            .expect("pre-first-chunk record is taken exactly once")
+    }
+}
+
+impl Drop for PreFirstChunkGuard {
+    fn drop(&mut self) {
+        if let Some(record) = self.record.take() {
+            record_later(record.into_record(StreamTerminal::CallerDisconnected, Usage::default()));
+        }
+    }
+}
+
+fn pre_first_failure(
+    guard: &mut PreFirstChunkGuard,
+    code: &'static str,
+    next_attempt_followed: bool,
+) -> (Vec<RouteAttemptRecord>, ProxyError) {
+    let mut record = guard.disarm();
+    let error = ProxyError::fallbackable_gateway(code);
+    let mut attempt = RouteAttemptRecord::failed(
+        record.attempts.len().min(i32::MAX as usize) as i32 + 1,
+        &record.deployment,
+        record.attempt_started_at,
+        elapsed_ms(record.attempt_started),
+        &error,
+        next_attempt_followed,
+    );
+    attempt.upstream_status_code = Some(record.base.status_code.as_u16() as i32);
+    record.attempts.push(attempt);
+    (record.attempts, error)
+}
+
+struct StreamLogGuard {
+    upstream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    pending: Option<Bytes>,
+    record: Option<StreamLogRecord>,
+    usage: Usage,
+    observer: SseObserver,
+    done_pending: bool,
+    finished: bool,
+}
+
+impl StreamLogGuard {
+    fn new(
+        upstream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+        first_chunk: Bytes,
+        record: StreamLogRecord,
+    ) -> Self {
+        Self {
+            upstream: Box::pin(upstream),
+            pending: Some(first_chunk),
+            record: Some(record),
+            usage: Usage::default(),
+            observer: SseObserver::default(),
+            done_pending: false,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self, terminal: StreamTerminal) {
+        if let Some(record) = self.record.take() {
+            record_later(record.into_record(terminal, std::mem::take(&mut self.usage)));
+        }
+        self.finished = true;
+    }
+}
+
+impl Stream for StreamLogGuard {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            if self.finished {
+                return Poll::Ready(None);
+            }
+            if self.done_pending {
+                self.finish(StreamTerminal::Completed);
+                return Poll::Ready(None);
+            }
+
+            let next = if let Some(bytes) = self.pending.take() {
+                Some(Ok(bytes))
+            } else {
+                match self.upstream.as_mut().poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(next) => next,
+                }
+            };
+
+            match next {
+                Some(Ok(bytes)) if bytes.is_empty() => continue,
+                Some(Ok(bytes)) => {
+                    let mut usage = std::mem::take(&mut self.usage);
+                    if self.observer.observe(&bytes, &mut usage).is_err() {
+                        self.usage = usage;
+                        tracing::warn!(
+                            max_pending_bytes = MAX_PENDING_SSE_EVENT_BYTES,
+                            "streaming upstream SSE event exceeded buffer limit"
+                        );
+                        self.finish(StreamTerminal::UpstreamInterrupted {
+                            code: "upstream_read_failed",
+                        });
+                        return Poll::Ready(Some(Err(std::io::Error::other(
+                            "upstream_read_failed",
+                        ))));
+                    }
+                    self.usage = usage;
+                    if self.observer.done {
+                        self.done_pending = true;
+                    }
+                    return Poll::Ready(Some(Ok(bytes)));
+                }
+                Some(Err(error)) => {
+                    tracing::warn!(%error, "streaming upstream interrupted");
+                    self.finish(StreamTerminal::UpstreamInterrupted {
+                        code: "upstream_read_failed",
+                    });
+                    return Poll::Ready(Some(Err(std::io::Error::other("upstream_read_failed"))));
+                }
+                None => {
+                    self.finish(StreamTerminal::UpstreamInterrupted {
+                        code: "upstream_missing_done",
+                    });
+                    return Poll::Ready(Some(Err(std::io::Error::other("upstream_missing_done"))));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StreamLogGuard {
+    fn drop(&mut self) {
+        if self.record.is_some() {
+            self.finish(StreamTerminal::CallerDisconnected);
+        }
+    }
+}
+
+#[derive(Default)]
+struct SseObserver {
+    buffer: Vec<u8>,
+    done: bool,
+}
+
+impl SseObserver {
+    fn observe(&mut self, bytes: &Bytes, usage: &mut Usage) -> Result<(), ()> {
+        if self.buffer.len().saturating_add(bytes.len()) > MAX_PENDING_SSE_EVENT_BYTES {
+            self.buffer.clear();
+            return Err(());
+        }
+        self.buffer.extend_from_slice(bytes);
+        while let Some((event_end, delimiter_len)) = sse_event_boundary(&self.buffer) {
+            let event = self.buffer[..event_end].to_vec();
+            self.buffer.drain(..event_end + delimiter_len);
+            let Ok(event) = std::str::from_utf8(&event) else {
+                continue;
+            };
+            let mut data = String::new();
+            for line in event.lines() {
+                let line = line.trim_end_matches('\r');
+                let Some(value) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(value.strip_prefix(' ').unwrap_or(value));
+            }
+            if data == "[DONE]" {
+                self.done = true;
+            } else if !data.is_empty() {
+                usage.merge_sse_data(&data);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn sse_event_boundary(bytes: &[u8]) -> Option<(usize, usize)> {
+    let lf = bytes.windows(2).position(|window| window == b"\n\n");
+    let crlf = bytes.windows(4).position(|window| window == b"\r\n\r\n");
+    match (lf, crlf) {
+        (Some(lf), Some(crlf)) if lf <= crlf => Some((lf, 2)),
+        (Some(_), Some(crlf)) => Some((crlf, 4)),
+        (Some(lf), None) => Some((lf, 2)),
+        (None, Some(crlf)) => Some((crlf, 4)),
+        (None, None) => None,
     }
 }
 
@@ -992,6 +1374,27 @@ impl LogBase {
 }
 
 impl LogRecord {
+    pub(crate) fn with_attempts(mut self, attempts: Vec<RouteAttemptRecord>) -> Self {
+        self.attempt_count = attempts.len().min(i32::MAX as usize) as i32;
+        self.fallback_used = attempts.len() > 1;
+        if let Some(last_attempt) = attempts.last() {
+            self.provider_id = Some(last_attempt.provider_id);
+            self.model_deployment_id = Some(last_attempt.model_deployment_id);
+        }
+        self.attempts = attempts;
+        self
+    }
+
+    fn with_stream_terminal(
+        mut self,
+        outcome: StreamOutcome,
+        interruption_class: Option<StreamInterruptionClass>,
+    ) -> Self {
+        self.stream_outcome = Some(outcome);
+        self.stream_interruption_class = interruption_class;
+        self
+    }
+
     pub(crate) fn success(
         base: LogBase,
         attempt_count: i32,
@@ -1014,9 +1417,12 @@ impl LogRecord {
             is_streaming: base.is_streaming,
             attempt_count: base.attempt_count,
             routing_outcome: base.routing_outcome,
+            stream_outcome: None,
+            stream_interruption_class: None,
             error_code: None,
             error_message: None,
             usage: Usage::from_body(body),
+            attempts: Vec::new(),
         }
     }
 
@@ -1035,24 +1441,34 @@ impl LogRecord {
             is_streaming: base.is_streaming,
             attempt_count: base.attempt_count,
             routing_outcome: base.routing_outcome,
+            stream_outcome: None,
+            stream_interruption_class: None,
             error_code: Some(code),
             error_message: Some(code),
             usage: Usage::default(),
+            attempts: Vec::new(),
         }
     }
 
     async fn insert(self) -> Result<(), sqlx::Error> {
+        let request_log_id = Uuid::now_v7();
+        let mut transaction = self.pool.begin().await?;
         sqlx::query(
             r#"
             insert into request_logs (
                 id, trace_id, virtual_key_id, model_id, model_name, provider_id, model_deployment_id,
                 status_code, latency_ms, fallback_used, is_streaming, attempt_count, routing_outcome,
-                error_code, error_message, prompt_tokens, completion_tokens, total_tokens
+                stream_outcome, stream_interruption_class, error_code, error_message,
+                prompt_tokens, completion_tokens, total_tokens,
+                route_attempts_complete
             )
-            values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+            values (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, true
+            )
             "#,
         )
-        .bind(Uuid::now_v7())
+        .bind(request_log_id)
         .bind(self.trace_id)
         .bind(self.virtual_key_id)
         .bind(self.model_id)
@@ -1065,13 +1481,48 @@ impl LogRecord {
         .bind(self.is_streaming)
         .bind(self.attempt_count)
         .bind(self.routing_outcome)
+        .bind(self.stream_outcome.map(StreamOutcome::as_str))
+        .bind(
+            self.stream_interruption_class
+                .map(StreamInterruptionClass::as_str),
+        )
         .bind(self.error_code)
         .bind(self.error_message)
         .bind(self.usage.prompt_tokens)
         .bind(self.usage.completion_tokens)
         .bind(self.usage.total_tokens)
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await?;
+
+        for attempt in self.attempts {
+            sqlx::query(
+                r#"
+                insert into route_attempt_logs (
+                    id, request_log_id, attempt_order, provider_id, provider_name,
+                    model_deployment_id, upstream_model_name, started_at, latency_ms,
+                    outcome, error_class, upstream_status_code, next_attempt_followed
+                )
+                values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                "#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(request_log_id)
+            .bind(attempt.attempt_order)
+            .bind(attempt.provider_id)
+            .bind(attempt.provider_name)
+            .bind(attempt.model_deployment_id)
+            .bind(attempt.upstream_model_name)
+            .bind(attempt.started_at)
+            .bind(attempt.latency_ms)
+            .bind(attempt.outcome.as_str())
+            .bind(attempt.error_class.map(RouteAttemptErrorClass::as_str))
+            .bind(attempt.upstream_status_code)
+            .bind(attempt.next_attempt_followed)
+            .execute(&mut *transaction)
+            .await?;
+        }
+
+        transaction.commit().await?;
         Ok(())
     }
 }
@@ -1093,25 +1544,14 @@ impl Usage {
         }
     }
 
-    fn merge_sse_bytes(&mut self, bytes: &Bytes) {
-        let Ok(text) = std::str::from_utf8(bytes) else {
+    fn merge_sse_data(&mut self, data: &str) {
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
             return;
         };
-        for line in text.lines() {
-            let Some(data) = line.strip_prefix("data: ") else {
-                continue;
-            };
-            if data == "[DONE]" {
-                continue;
-            }
-            let Ok(value) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            let usage = Self::from_body(&value);
-            self.prompt_tokens = usage.prompt_tokens.or(self.prompt_tokens);
-            self.completion_tokens = usage.completion_tokens.or(self.completion_tokens);
-            self.total_tokens = usage.total_tokens.or(self.total_tokens);
-        }
+        let usage = Self::from_body(&value);
+        self.prompt_tokens = usage.prompt_tokens.or(self.prompt_tokens);
+        self.completion_tokens = usage.completion_tokens.or(self.completion_tokens);
+        self.total_tokens = usage.total_tokens.or(self.total_tokens);
     }
 }
 
@@ -1153,13 +1593,384 @@ impl VirtualKey {
     }
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub(crate) struct RouteDeployment {
     id: Uuid,
     provider_id: Uuid,
+    provider_name: String,
     pub(crate) upstream_model_name: String,
     base_url: String,
     api_key_env_var: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
+enum RouteAttemptOutcome {
+    Succeeded,
+    Rejected,
+    Failed,
+    Cancelled,
+}
+
+impl RouteAttemptOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Rejected => "rejected",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
+enum RouteAttemptErrorClass {
+    ProviderRejected,
+    RateLimited,
+    ProviderUnavailable,
+    Timeout,
+    TransportError,
+    InvalidResponse,
+    StreamInterrupted,
+    CallerDisconnected,
+    Unknown,
+}
+
+impl RouteAttemptErrorClass {
+    fn from_proxy_error(error: &ProxyError) -> Self {
+        match error.upstream_status {
+            Some(StatusCode::TOO_MANY_REQUESTS) => Self::RateLimited,
+            Some(status) if status.is_server_error() => Self::ProviderUnavailable,
+            _ if error.code == "provider_timeout" => Self::Timeout,
+            _ if error.code == "provider_unreachable" => Self::TransportError,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ProviderRejected => "provider_rejected",
+            Self::RateLimited => "rate_limited",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::Timeout => "timeout",
+            Self::TransportError => "transport_error",
+            Self::InvalidResponse => "invalid_response",
+            Self::StreamInterrupted => "stream_interrupted",
+            Self::CallerDisconnected => "caller_disconnected",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RouteAttemptRecord {
+    attempt_order: i32,
+    provider_id: Uuid,
+    provider_name: String,
+    model_deployment_id: Uuid,
+    upstream_model_name: String,
+    started_at: OffsetDateTime,
+    latency_ms: i32,
+    outcome: RouteAttemptOutcome,
+    error_class: Option<RouteAttemptErrorClass>,
+    upstream_status_code: Option<i32>,
+    next_attempt_followed: bool,
+}
+
+impl RouteAttemptRecord {
+    pub(crate) fn mark_not_followed(&mut self) {
+        self.next_attempt_followed = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        attempt_order: i32,
+        deployment: &RouteDeployment,
+        started_at: OffsetDateTime,
+        latency_ms: i32,
+        outcome: RouteAttemptOutcome,
+        error_class: Option<RouteAttemptErrorClass>,
+        upstream_status_code: Option<i32>,
+        next_attempt_followed: bool,
+    ) -> Self {
+        Self {
+            attempt_order,
+            provider_id: deployment.provider_id,
+            provider_name: deployment.provider_name.clone(),
+            model_deployment_id: deployment.id,
+            upstream_model_name: deployment.upstream_model_name.clone(),
+            started_at,
+            latency_ms,
+            outcome,
+            error_class,
+            upstream_status_code,
+            next_attempt_followed,
+        }
+    }
+
+    pub(crate) fn succeeded(
+        attempt_order: i32,
+        deployment: &RouteDeployment,
+        started_at: OffsetDateTime,
+        latency_ms: i32,
+        status: StatusCode,
+    ) -> Self {
+        Self::new(
+            attempt_order,
+            deployment,
+            started_at,
+            latency_ms,
+            RouteAttemptOutcome::Succeeded,
+            None,
+            Some(status.as_u16() as i32),
+            false,
+        )
+    }
+
+    pub(crate) fn rejected(
+        attempt_order: i32,
+        deployment: &RouteDeployment,
+        started_at: OffsetDateTime,
+        latency_ms: i32,
+        status: StatusCode,
+    ) -> Self {
+        Self::new(
+            attempt_order,
+            deployment,
+            started_at,
+            latency_ms,
+            RouteAttemptOutcome::Rejected,
+            Some(RouteAttemptErrorClass::ProviderRejected),
+            Some(status.as_u16() as i32),
+            false,
+        )
+    }
+
+    pub(crate) fn failed(
+        attempt_order: i32,
+        deployment: &RouteDeployment,
+        started_at: OffsetDateTime,
+        latency_ms: i32,
+        error: &ProxyError,
+        next_attempt_followed: bool,
+    ) -> Self {
+        Self::new(
+            attempt_order,
+            deployment,
+            started_at,
+            latency_ms,
+            RouteAttemptOutcome::Failed,
+            Some(RouteAttemptErrorClass::from_proxy_error(error)),
+            error.upstream_status.map(|status| status.as_u16() as i32),
+            next_attempt_followed,
+        )
+    }
+
+    fn stream_interrupted(
+        attempt_order: i32,
+        deployment: &RouteDeployment,
+        started_at: OffsetDateTime,
+        latency_ms: i32,
+        status: StatusCode,
+    ) -> Self {
+        Self::new(
+            attempt_order,
+            deployment,
+            started_at,
+            latency_ms,
+            RouteAttemptOutcome::Failed,
+            Some(RouteAttemptErrorClass::StreamInterrupted),
+            Some(status.as_u16() as i32),
+            false,
+        )
+    }
+
+    fn caller_disconnected(
+        attempt_order: i32,
+        deployment: &RouteDeployment,
+        started_at: OffsetDateTime,
+        latency_ms: i32,
+        status: StatusCode,
+    ) -> Self {
+        Self::new(
+            attempt_order,
+            deployment,
+            started_at,
+            latency_ms,
+            RouteAttemptOutcome::Cancelled,
+            Some(RouteAttemptErrorClass::CallerDisconnected),
+            Some(status.as_u16() as i32),
+            false,
+        )
+    }
+}
+
+#[cfg(test)]
+mod route_attempt_unit_tests {
+    use super::{
+        ProxyError, RouteAttemptErrorClass, RouteAttemptOutcome, RouteAttemptRecord,
+        RouteDeployment, log_persistence_failure_count, record_persistence_failure,
+    };
+    use axum::http::StatusCode;
+    use time::OffsetDateTime;
+    use uuid::Uuid;
+
+    #[test]
+    fn route_attempt_classifies_provider_failures_safely() {
+        let cases = [
+            (
+                ProxyError::upstream_failure(StatusCode::TOO_MANY_REQUESTS, "provider_unavailable"),
+                RouteAttemptErrorClass::RateLimited,
+            ),
+            (
+                ProxyError::upstream_failure(StatusCode::BAD_GATEWAY, "provider_unavailable"),
+                RouteAttemptErrorClass::ProviderUnavailable,
+            ),
+            (
+                ProxyError::fallbackable_gateway("provider_timeout"),
+                RouteAttemptErrorClass::Timeout,
+            ),
+            (
+                ProxyError::fallbackable_gateway("provider_unreachable"),
+                RouteAttemptErrorClass::TransportError,
+            ),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(RouteAttemptErrorClass::from_proxy_error(&error), expected);
+        }
+    }
+
+    #[test]
+    fn route_attempt_preserves_order_snapshots_and_actual_continuation() {
+        let deployment = RouteDeployment {
+            id: Uuid::now_v7(),
+            provider_id: Uuid::now_v7(),
+            provider_name: "primary-openai".to_owned(),
+            upstream_model_name: "gpt-4o-mini-2024-07-18".to_owned(),
+            base_url: "https://provider.test/v1".to_owned(),
+            api_key_env_var: "PROVIDER_KEY".to_owned(),
+        };
+
+        let attempt = RouteAttemptRecord::new(
+            2,
+            &deployment,
+            OffsetDateTime::UNIX_EPOCH,
+            37,
+            RouteAttemptOutcome::Failed,
+            Some(RouteAttemptErrorClass::RateLimited),
+            Some(429),
+            true,
+        );
+
+        assert_eq!(attempt.attempt_order, 2);
+        assert_eq!(attempt.provider_name, "primary-openai");
+        assert_eq!(attempt.upstream_model_name, "gpt-4o-mini-2024-07-18");
+        assert_eq!(attempt.started_at, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(attempt.latency_ms, 37);
+        assert_eq!(attempt.outcome, RouteAttemptOutcome::Failed);
+        assert_eq!(
+            attempt.error_class,
+            Some(RouteAttemptErrorClass::RateLimited)
+        );
+        assert_eq!(attempt.upstream_status_code, Some(429));
+        assert!(attempt.next_attempt_followed);
+    }
+
+    #[test]
+    fn route_attempt_constructors_keep_fact_separate_from_retry_policy() {
+        let deployment = RouteDeployment {
+            id: Uuid::now_v7(),
+            provider_id: Uuid::now_v7(),
+            provider_name: "primary-openai".to_owned(),
+            upstream_model_name: "gpt-4o-mini-2024-07-18".to_owned(),
+            base_url: "https://provider.test/v1".to_owned(),
+            api_key_env_var: "PROVIDER_KEY".to_owned(),
+        };
+
+        let succeeded = RouteAttemptRecord::succeeded(
+            1,
+            &deployment,
+            OffsetDateTime::UNIX_EPOCH,
+            11,
+            StatusCode::OK,
+        );
+        assert_eq!(succeeded.outcome, RouteAttemptOutcome::Succeeded);
+        assert_eq!(succeeded.error_class, None);
+        assert_eq!(succeeded.upstream_status_code, Some(200));
+        assert!(!succeeded.next_attempt_followed);
+
+        let rejected = RouteAttemptRecord::rejected(
+            1,
+            &deployment,
+            OffsetDateTime::UNIX_EPOCH,
+            12,
+            StatusCode::BAD_REQUEST,
+        );
+        assert_eq!(rejected.outcome, RouteAttemptOutcome::Rejected);
+        assert_eq!(
+            rejected.error_class,
+            Some(RouteAttemptErrorClass::ProviderRejected)
+        );
+        assert_eq!(rejected.upstream_status_code, Some(400));
+        assert!(!rejected.next_attempt_followed);
+
+        let failure =
+            ProxyError::upstream_failure(StatusCode::TOO_MANY_REQUESTS, "provider_unavailable");
+        let failed = RouteAttemptRecord::failed(
+            1,
+            &deployment,
+            OffsetDateTime::UNIX_EPOCH,
+            13,
+            &failure,
+            true,
+        );
+        assert_eq!(failed.outcome, RouteAttemptOutcome::Failed);
+        assert_eq!(
+            failed.error_class,
+            Some(RouteAttemptErrorClass::RateLimited)
+        );
+        assert_eq!(failed.upstream_status_code, Some(429));
+        assert!(failed.next_attempt_followed);
+    }
+
+    #[test]
+    fn streaming_interruption_is_a_terminal_failed_attempt() {
+        let deployment = RouteDeployment {
+            id: Uuid::now_v7(),
+            provider_id: Uuid::now_v7(),
+            provider_name: "primary-openai".to_owned(),
+            upstream_model_name: "gpt-4o-mini-2024-07-18".to_owned(),
+            base_url: "https://provider.test/v1".to_owned(),
+            api_key_env_var: "PROVIDER_KEY".to_owned(),
+        };
+
+        let attempt = RouteAttemptRecord::stream_interrupted(
+            1,
+            &deployment,
+            OffsetDateTime::UNIX_EPOCH,
+            41,
+            StatusCode::OK,
+        );
+
+        assert_eq!(attempt.outcome, RouteAttemptOutcome::Failed);
+        assert_eq!(
+            attempt.error_class,
+            Some(RouteAttemptErrorClass::StreamInterrupted)
+        );
+        assert_eq!(attempt.upstream_status_code, Some(200));
+        assert!(!attempt.next_attempt_followed);
+    }
+
+    #[test]
+    fn persistence_failure_increments_the_internal_counter() {
+        let before = log_persistence_failure_count();
+
+        record_persistence_failure(Uuid::now_v7(), "transaction_failed");
+
+        assert_eq!(log_persistence_failure_count(), before + 1);
+    }
 }
 
 #[derive(Debug)]
@@ -1291,7 +2102,11 @@ mod tests {
     };
     use serde_json::Value;
     use sqlx::postgres::PgPoolOptions;
-    use tokio::net::TcpListener;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::Notify,
+    };
     use tower::ServiceExt;
 
     use super::*;
@@ -1454,6 +2269,13 @@ mod tests {
         assert!(!log.4);
         assert_eq!(log.5, 1);
         assert_eq!(log.6, "primary_success");
+        let attempts = route_attempts(&pool, trace_id).await;
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].0, 1);
+        assert_eq!(attempts[0].1, "succeeded");
+        assert_eq!(attempts[0].2, None);
+        assert_eq!(attempts[0].3, Some(200));
+        assert!(!attempts[0].4);
     }
 
     #[tokio::test]
@@ -1485,11 +2307,20 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+        let trace_id =
+            Uuid::parse_str(response.headers()[TRACE_ID_HEADER].to_str().unwrap()).unwrap();
         assert_eq!(json_body(response).await["id"], "chatcmpl-fallback");
         let log = latest_log(&pool).await;
         assert!(log.2);
         assert_eq!(log.5, 2);
         assert_eq!(log.6, "fallback_success");
+        let attempts = route_attempts(&pool, trace_id).await;
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].1, "failed");
+        assert_eq!(attempts[0].2.as_deref(), Some("provider_unavailable"));
+        assert!(attempts[0].4);
+        assert_eq!(attempts[1].1, "succeeded");
+        assert!(!attempts[1].4);
     }
 
     #[tokio::test]
@@ -1539,6 +2370,13 @@ mod tests {
         assert_eq!(log.3, trace_id);
         assert_eq!(log.5, 2);
         assert_eq!(log.6, "all_attempts_failed");
+        let attempts = route_attempts(&pool, trace_id).await;
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].3, Some(500));
+        assert!(attempts[0].4);
+        assert_eq!(attempts[1].2.as_deref(), Some("rate_limited"));
+        assert_eq!(attempts[1].3, Some(429));
+        assert!(!attempts[1].4);
     }
 
     #[tokio::test]
@@ -1566,6 +2404,8 @@ mod tests {
         let response = chat_once(router(pool.clone()), &fixture.plaintext_key).await;
 
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let trace_id =
+            Uuid::parse_str(response.headers()[TRACE_ID_HEADER].to_str().unwrap()).unwrap();
         assert_eq!(
             json_body(response).await["error"]["code"],
             "provider_api_key_missing"
@@ -1574,6 +2414,55 @@ mod tests {
         assert!(!log.2);
         assert_eq!(log.5, 0);
         assert_eq!(log.6, "not_routed");
+        assert!(route_attempts(&pool, trace_id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_fallback_secret_does_not_claim_an_attempt_followed() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed fallback secret test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let failing = upstream(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"no"}"#).await;
+        let missing = upstream(StatusCode::OK, r#"{"id":"should-not-call"}"#).await;
+        let fixture = seed_route(&pool, &failing, 10).await;
+        seed_deployment(&pool, fixture.model_id, &missing, 20).await;
+        sqlx::query(
+            r#"
+            update providers p
+            set api_key_env_var = $2
+            from model_deployments d
+            where d.provider_id = p.id and d.model_id = $1 and d.priority = 20
+            "#,
+        )
+        .bind(fixture.model_id)
+        .bind(format!(
+            "REVUE_HUB_MISSING_FALLBACK_KEY_{}",
+            Uuid::now_v7().simple()
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let response = chat_once(router(pool.clone()), &fixture.plaintext_key).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let trace_id =
+            Uuid::parse_str(response.headers()[TRACE_ID_HEADER].to_str().unwrap()).unwrap();
+        assert_eq!(
+            json_body(response).await["error"]["code"],
+            "provider_api_key_missing"
+        );
+        let log = latest_log(&pool).await;
+        assert!(!log.2);
+        assert_eq!(log.5, 1);
+        assert_eq!(log.6, "all_attempts_failed");
+        let attempts = route_attempts(&pool, trace_id).await;
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].1, "failed");
+        assert!(!attempts[0].4);
     }
 
     #[tokio::test]
@@ -1601,8 +2490,16 @@ mod tests {
             eprintln!("skipping postgres-backed streaming test; set REVUE_HUB_TEST_DATABASE_URL");
             return;
         };
-        let upstream =
-            streaming_upstream(StatusCode::OK, &["data: one\n\n", "data: [DONE]\n\n"]).await;
+        let upstream = streaming_upstream(
+            StatusCode::OK,
+            &[
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,",
+                "\"completion_tokens\":5,\"total_tokens\":8}}\n\n",
+                "data: [DO",
+                "NE]\n\n",
+            ],
+        )
+        .await;
         let fixture = seed_route(&pool, &upstream, 10).await;
 
         let response = router(pool.clone())
@@ -1632,32 +2529,31 @@ mod tests {
             .unwrap();
         assert_eq!(
             std::str::from_utf8(&body).unwrap(),
-            "data: one\n\ndata: [DONE]\n\n"
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":5,\"total_tokens\":8}}\n\ndata: [DONE]\n\n"
         );
         let log = latest_log(&pool).await;
         assert_eq!(log.0, 200);
+        assert_eq!(log.1, Some(8));
         assert_eq!(log.3, trace_id);
         assert!(log.4);
         assert_eq!(log.5, 1);
         assert_eq!(log.6, "primary_success");
+        assert_eq!(log.8.as_deref(), Some("completed"));
+        assert_eq!(log.9, None);
+        let attempts = route_attempts(&pool, trace_id).await;
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].1, "succeeded");
+        assert_eq!(attempts[0].3, Some(200));
     }
 
     #[tokio::test]
-    async fn streams_from_fallback_before_first_chunk() {
+    async fn upstream_error_after_done_does_not_change_completion() {
         let Some(pool) = integration_pool().await else {
-            eprintln!(
-                "skipping postgres-backed streaming fallback test; set REVUE_HUB_TEST_DATABASE_URL"
-            );
+            eprintln!("skipping postgres-backed post-DONE test; set REVUE_HUB_TEST_DATABASE_URL");
             return;
         };
-        let failing = upstream(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            r#"{"error":{"message":"no"}}"#,
-        )
-        .await;
-        let winning = streaming_upstream(StatusCode::OK, &["data: fallback\n\n"]).await;
-        let fixture = seed_route(&pool, &failing, 10).await;
-        seed_deployment(&pool, fixture.model_id, &winning, 20).await;
+        let upstream = streaming_done_then_error_upstream().await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
 
         let response = router(pool.clone())
             .oneshot(
@@ -1678,12 +2574,68 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
-        assert_eq!(std::str::from_utf8(&body).unwrap(), "data: fallback\n\n");
+        assert_eq!(body, Bytes::from_static(b"data: [DONE]\n\n"));
+        let log = latest_log(&pool).await;
+        assert_eq!(log.6, "primary_success");
+        assert_eq!(log.7, None);
+        assert_eq!(log.8.as_deref(), Some("completed"));
+        assert_eq!(log.9, None);
+    }
+
+    #[tokio::test]
+    async fn streams_from_fallback_before_first_chunk() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed streaming fallback test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let failing = upstream(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":{"message":"no"}}"#,
+        )
+        .await;
+        let winning =
+            streaming_upstream(StatusCode::OK, &["data: fallback\n\n", "data: [DONE]\n\n"]).await;
+        let fixture = seed_route(&pool, &failing, 10).await;
+        seed_deployment(&pool, fixture.model_id, &winning, 20).await;
+
+        let response = router(pool.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", format!("Bearer {}", fixture.plaintext_key))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-4o-mini","messages":[],"stream":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let trace_id =
+            Uuid::parse_str(response.headers()[TRACE_ID_HEADER].to_str().unwrap()).unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            "data: fallback\n\ndata: [DONE]\n\n"
+        );
         let log = latest_log(&pool).await;
         assert!(log.2);
         assert!(log.4);
         assert_eq!(log.5, 2);
         assert_eq!(log.6, "fallback_success");
+        let attempts = route_attempts(&pool, trace_id).await;
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].1, "failed");
+        assert!(attempts[0].4);
+        assert_eq!(attempts[1].1, "succeeded");
+        assert!(!attempts[1].4);
     }
 
     #[tokio::test]
@@ -1695,7 +2647,11 @@ mod tests {
             return;
         };
         let failing = streaming_error_upstream().await;
-        let winning = streaming_upstream(StatusCode::OK, &["data: fallback-after-error\n\n"]).await;
+        let winning = streaming_upstream(
+            StatusCode::OK,
+            &["data: fallback-after-error\n\n", "data: [DONE]\n\n"],
+        )
+        .await;
         let fixture = seed_route(&pool, &failing, 10).await;
         seed_deployment(&pool, fixture.model_id, &winning, 20).await;
 
@@ -1720,7 +2676,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             std::str::from_utf8(&body).unwrap(),
-            "data: fallback-after-error\n\n"
+            "data: fallback-after-error\n\ndata: [DONE]\n\n"
         );
         let log = latest_log(&pool).await;
         assert!(log.2);
@@ -1756,16 +2712,282 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        assert_eq!(std::str::from_utf8(&body).unwrap(), "data: first\n\n");
+        let trace_id =
+            Uuid::parse_str(response.headers()[TRACE_ID_HEADER].to_str().unwrap()).unwrap();
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(
+            body.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"data: first\n\n")
+        );
+        assert!(body.next().await.unwrap().is_err());
         let log = latest_log(&pool).await;
         assert!(!log.2);
         assert!(log.4);
         assert_eq!(log.5, 1);
-        assert_eq!(log.6, "stream_interrupted");
-        assert_eq!(log.7.as_deref(), Some("stream_interrupted"));
+        assert_eq!(log.6, "primary_success");
+        assert_eq!(log.7.as_deref(), Some("upstream_read_failed"));
+        assert_eq!(log.8.as_deref(), Some("interrupted"));
+        assert_eq!(log.9.as_deref(), Some("upstream_after_first_chunk"));
+        let attempts = route_attempts(&pool, trace_id).await;
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].1, "failed");
+        assert_eq!(attempts[0].2.as_deref(), Some("stream_interrupted"));
+        assert_eq!(attempts[0].3, Some(200));
+    }
+
+    #[tokio::test]
+    async fn upstream_failure_after_first_chunk_aborts_real_tcp_response() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed real TCP interruption test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = streaming_interrupted_upstream().await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        let gateway = serve_gateway(router(pool.clone())).await;
+        let mut caller = connect_streaming_caller(gateway, &fixture.plaintext_key).await;
+
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), caller.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(
+            response
+                .windows(b"data: first\n\n".len())
+                .any(|window| window == b"data: first\n\n")
+        );
+        assert!(!response.windows(6).any(|window| window == b"[DONE]"));
+        assert!(!response.ends_with(b"0\r\n\r\n"));
+
+        let log = latest_log(&pool).await;
+        assert_eq!(log.7.as_deref(), Some("upstream_read_failed"));
+        assert_eq!(log.8.as_deref(), Some("interrupted"));
+        assert_eq!(log.9.as_deref(), Some("upstream_after_first_chunk"));
+    }
+
+    #[tokio::test]
+    async fn empty_stream_fails_before_first_chunk() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed empty stream test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = streaming_upstream(StatusCode::OK, &[]).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+
+        let response = router(pool.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", format!("Bearer {}", fixture.plaintext_key))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-4o-mini","messages":[],"stream":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            json_body(response).await["error"]["code"],
+            "upstream_empty_stream"
+        );
+        let log = latest_log(&pool).await;
+        assert_eq!(log.7.as_deref(), Some("upstream_empty_stream"));
+        assert_eq!(log.8.as_deref(), Some("failed"));
+        assert_eq!(log.9.as_deref(), Some("upstream_before_first_chunk"));
+    }
+
+    #[tokio::test]
+    async fn eof_without_done_interrupts_after_first_chunk() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed missing done test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = streaming_upstream(StatusCode::OK, &["data: first\n\n"]).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+
+        let response = router(pool.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", format!("Bearer {}", fixture.plaintext_key))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-4o-mini","messages":[],"stream":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(
+            body.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"data: first\n\n")
+        );
+        assert!(body.next().await.unwrap().is_err());
+        let log = latest_log(&pool).await;
+        assert_eq!(log.6, "primary_success");
+        assert_eq!(log.7.as_deref(), Some("upstream_missing_done"));
+        assert_eq!(log.8.as_deref(), Some("interrupted"));
+        assert_eq!(log.9.as_deref(), Some("upstream_after_first_chunk"));
+    }
+
+    #[tokio::test]
+    async fn oneshot_cancellation_before_first_chunk_records_caller_disconnect() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed oneshot disconnect test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let (upstream, ready) = disconnect_upstream(false).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        let app = router(pool.clone());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("authorization", format!("Bearer {}", fixture.plaintext_key))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"model":"gpt-4o-mini","messages":[],"stream":true}"#,
+            ))
+            .unwrap();
+        let caller = tokio::spawn(async move { app.oneshot(request).await });
+
+        tokio::time::timeout(Duration::from_secs(2), ready.notified())
+            .await
+            .unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+
+        let log = latest_log(&pool).await;
+        assert_eq!(log.8.as_deref(), Some("interrupted"));
+        assert_eq!(log.9.as_deref(), Some("caller_disconnected"));
+        assert_eq!(request_log_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn oneshot_body_drop_after_first_chunk_records_caller_disconnect() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed oneshot disconnect test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let (upstream, _) = disconnect_upstream(true).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        let response = router(pool.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", format!("Bearer {}", fixture.plaintext_key))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-4o-mini","messages":[],"stream":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut body = response.into_body().into_data_stream();
+
+        assert!(body.next().await.unwrap().is_ok());
+        drop(body);
+
+        let log = latest_log(&pool).await;
+        assert_eq!(log.1, Some(8));
+        assert_eq!(log.8.as_deref(), Some("interrupted"));
+        assert_eq!(log.9.as_deref(), Some("caller_disconnected"));
+        assert_eq!(request_log_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn caller_disconnect_before_first_chunk_is_terminal() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed caller disconnect test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let (upstream, ready) = disconnect_upstream(false).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        let gateway = serve_gateway(router(pool.clone())).await;
+        let mut caller = connect_streaming_caller(gateway, &fixture.plaintext_key).await;
+
+        tokio::time::timeout(Duration::from_secs(2), ready.notified())
+            .await
+            .unwrap();
+        caller.shutdown().await.unwrap();
+        drop(caller);
+
+        let log = latest_log(&pool).await;
+        assert_eq!(log.0, 200);
+        assert!(!log.2);
+        assert_eq!(log.5, 1);
+        assert_eq!(log.6, "primary_success");
+        assert_eq!(log.7, None);
+        assert_eq!(log.8.as_deref(), Some("interrupted"));
+        assert_eq!(log.9.as_deref(), Some("caller_disconnected"));
+        assert_eq!(request_log_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn caller_disconnect_after_first_chunk_retains_observed_usage() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed caller disconnect test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let (upstream, ready) = disconnect_upstream(true).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        let gateway = serve_gateway(router(pool.clone())).await;
+        let mut caller = connect_streaming_caller(gateway, &fixture.plaintext_key).await;
+
+        tokio::time::timeout(Duration::from_secs(2), ready.notified())
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        while !response
+            .windows(13)
+            .any(|window| window == b"total_tokens\"")
+        {
+            let mut buffer = [0_u8; 1024];
+            let read = tokio::time::timeout(Duration::from_secs(2), caller.read(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(read > 0);
+            response.extend_from_slice(&buffer[..read]);
+        }
+        caller.shutdown().await.unwrap();
+        drop(caller);
+
+        let log = latest_log(&pool).await;
+        assert_eq!(log.0, 200);
+        assert_eq!(log.1, Some(8));
+        assert!(!log.2);
+        assert_eq!(log.5, 1);
+        assert_eq!(log.6, "primary_success");
+        assert_eq!(log.7, None);
+        assert_eq!(log.8.as_deref(), Some("interrupted"));
+        assert_eq!(log.9.as_deref(), Some("caller_disconnected"));
+        assert_eq!(request_log_count(&pool).await, 1);
     }
 
     #[tokio::test]
@@ -2201,6 +3423,92 @@ mod tests {
         format!("http://{addr}")
     }
 
+    async fn streaming_done_then_error_upstream() -> String {
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| async move {
+                assert_eq!(body["model"], "upstream-gpt");
+                let stream = async_stream::stream! {
+                    yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: [DONE]\n\n"));
+                    yield Err::<Bytes, std::io::Error>(std::io::Error::other("after done"));
+                };
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(stream),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    async fn disconnect_upstream(after_first_chunk: bool) -> (String, Arc<Notify>) {
+        let ready = Arc::new(Notify::new());
+        let route_ready = ready.clone();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let ready = route_ready.clone();
+                async move {
+                    assert_eq!(body["model"], "upstream-gpt");
+                    let stream = async_stream::stream! {
+                        if after_first_chunk {
+                            yield Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                                b"data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":5,\"total_tokens\":8}}\n\n",
+                            ));
+                        }
+                        ready.notify_one();
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: [DONE]\n\n"));
+                    };
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(stream),
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), ready)
+    }
+
+    async fn serve_gateway(app: Router) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    }
+
+    async fn connect_streaming_caller(gateway: std::net::SocketAddr, key: &str) -> TcpStream {
+        let body = r#"{"model":"gpt-4o-mini","messages":[],"stream":true}"#;
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {gateway}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut caller = TcpStream::connect(gateway).await.unwrap();
+        caller.write_all(request.as_bytes()).await.unwrap();
+        caller
+    }
+
+    async fn request_log_count(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("select count(*)::bigint from request_logs")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
     async fn seed_route(pool: &PgPool, upstream: &str, priority: i32) -> Fixture {
         let model_id = Uuid::now_v7();
         let provider_id = Uuid::now_v7();
@@ -2415,8 +3723,10 @@ mod tests {
         i32,
         String,
         Option<String>,
+        Option<String>,
+        Option<String>,
     ) {
-        for _ in 0..20 {
+        for _ in 0..80 {
             if let Some(row) = sqlx::query_as::<
                 _,
                 (
@@ -2428,12 +3738,15 @@ mod tests {
                     i32,
                     String,
                     Option<String>,
+                    Option<String>,
+                    Option<String>,
                 ),
             >(
                 r#"
                 select
                     status_code, total_tokens, fallback_used, trace_id,
-                    is_streaming, attempt_count, routing_outcome, error_code
+                    is_streaming, attempt_count, routing_outcome, error_code,
+                    stream_outcome, stream_interruption_class
                 from request_logs
                 order by created_at desc limit 1
                 "#,
@@ -2447,6 +3760,35 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("request log was not recorded");
+    }
+
+    async fn route_attempts(
+        pool: &PgPool,
+        trace_id: Uuid,
+    ) -> Vec<(
+        i32,
+        String,
+        Option<String>,
+        Option<i32>,
+        bool,
+        String,
+        String,
+    )> {
+        sqlx::query_as(
+            r#"
+            select
+                a.attempt_order, a.outcome, a.error_class, a.upstream_status_code,
+                a.next_attempt_followed, a.provider_name, a.upstream_model_name
+            from route_attempt_logs a
+            join request_logs l on l.id = a.request_log_id
+            where l.trace_id = $1
+            order by a.attempt_order
+            "#,
+        )
+        .bind(trace_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
     }
 
     async fn json_body(response: Response) -> Value {

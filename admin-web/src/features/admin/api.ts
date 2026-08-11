@@ -7,7 +7,7 @@ import type {
   ModelsRouting,
   OpenAiModelList,
   Provider,
-  RequestLog,
+  RequestLogDetail,
   RequestLogQuery,
   RequestLogPage,
   VirtualKey,
@@ -74,8 +74,8 @@ export function getRequestLogs(query: RequestLogQuery = {}): Promise<RequestLogP
   return getJson<RequestLogPage>(`/admin/api/request-logs${suffix}`)
 }
 
-export function getRequestLogByTrace(traceId: string): Promise<RequestLog> {
-  return getJson<RequestLog>(`/admin/api/request-logs/by-trace/${encodeURIComponent(traceId)}`)
+export function getRequestLogByTrace(traceId: string): Promise<RequestLogDetail> {
+  return getJson<RequestLogDetail>(`/admin/api/request-logs/by-trace/${encodeURIComponent(traceId)}`)
 }
 
 export function getMetrics(): Promise<string> {
