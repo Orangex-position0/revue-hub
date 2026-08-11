@@ -11,7 +11,7 @@ use crate::admin::{
     VirtualKeyAccessResponse, VirtualKeySecretResponse, allowed_model_ids, fetch_virtual_key,
     insert_model_access, new_virtual_key, validate_base_url, validate_env_var, validate_key_kind,
     validate_name, validate_non_empty, validate_optional_non_negative, validate_positive,
-    validate_priority,
+    validate_priority, validate_tokenizer_key,
 };
 
 pub(crate) async fn create_provider(
@@ -296,19 +296,21 @@ pub(crate) async fn create_deployment(
     request: CreateDeploymentRequest,
 ) -> Result<ModelDeployment, AdminError> {
     validate_non_empty(&request.upstream_model_name)?;
+    validate_tokenizer_key(request.tokenizer_key.as_deref())?;
     validate_priority(request.priority)?;
 
     sqlx::query_as(
         r#"
-        insert into model_deployments (id, model_id, provider_id, upstream_model_name, priority)
-        values ($1, $2, $3, $4, $5)
-        returning id, model_id, provider_id, upstream_model_name, priority, disabled, created_at, updated_at
+        insert into model_deployments (id, model_id, provider_id, upstream_model_name, tokenizer_key, priority)
+        values ($1, $2, $3, $4, $5, $6)
+        returning id, model_id, provider_id, upstream_model_name, tokenizer_key, priority, disabled, created_at, updated_at
         "#,
     )
     .bind(Uuid::now_v7())
     .bind(request.model_id)
     .bind(request.provider_id)
     .bind(request.upstream_model_name.trim())
+    .bind(request.tokenizer_key.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty()))
     .bind(request.priority)
     .fetch_one(pool)
     .await
@@ -323,6 +325,7 @@ pub(crate) async fn update_deployment(
     if let Some(upstream_model_name) = &request.upstream_model_name {
         validate_non_empty(upstream_model_name)?;
     }
+    validate_tokenizer_key(request.tokenizer_key.as_deref())?;
     if let Some(priority) = request.priority {
         validate_priority(priority)?;
     }
@@ -333,16 +336,21 @@ pub(crate) async fn update_deployment(
         set model_id = coalesce($2, model_id),
             provider_id = coalesce($3, provider_id),
             upstream_model_name = coalesce($4, upstream_model_name),
-            priority = coalesce($5, priority),
+            tokenizer_key = case
+                when $5::text = '' then null
+                else coalesce($5, tokenizer_key)
+            end,
+            priority = coalesce($6, priority),
             updated_at = now()
         where id = $1
-        returning id, model_id, provider_id, upstream_model_name, priority, disabled, created_at, updated_at
+        returning id, model_id, provider_id, upstream_model_name, tokenizer_key, priority, disabled, created_at, updated_at
         "#,
     )
     .bind(id)
     .bind(request.model_id)
     .bind(request.provider_id)
     .bind(request.upstream_model_name.map(|value| value.trim().to_owned()))
+    .bind(request.tokenizer_key.map(|value| value.trim().to_owned()))
     .bind(request.priority)
     .fetch_optional(pool)
     .await?
@@ -358,7 +366,7 @@ pub(crate) async fn disable_deployment(
         update model_deployments
         set disabled = true, updated_at = now()
         where id = $1
-        returning id, model_id, provider_id, upstream_model_name, priority, disabled, created_at, updated_at
+        returning id, model_id, provider_id, upstream_model_name, tokenizer_key, priority, disabled, created_at, updated_at
         "#,
     )
     .bind(id)

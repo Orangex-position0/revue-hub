@@ -53,7 +53,7 @@ An alternate caller-facing name that maps to a gateway model. Model aliases are 
 _Avoid_: model, deployment alias
 
 **Model Deployment**:
-A concrete provider-side model target behind a gateway model. It includes the provider, upstream model name, and routing metadata such as weight or fallback order.
+A concrete provider-side model target behind a gateway model. It includes the provider, upstream model name, tokenizer selection, and routing metadata such as weight or fallback order.
 _Avoid_: backend model, upstream model, provider model
 
 **Provider**:
@@ -101,12 +101,20 @@ The declared token allowance for a virtual key or team. A budget can block reque
 _Avoid_: cost budget, spend budget, request quota
 
 **Spend**:
-The recorded token consumption attributed to a virtual key, team, model, and request. Spend is historical evidence based on provider-reported usage, not a money calculation.
+The recorded token consumption attributed to a virtual key, team, model, and request. Spend is historical evidence based on recorded Usage, not a money calculation.
 _Avoid_: billing, charge, cost
 
 **Usage**:
-The token counts reported by the upstream provider for a request. The gateway records provider-reported usage only and does not estimate missing token counts.
-_Avoid_: token estimate, metering
+The token counts the gateway records for a request. Usage can come from provider reporting, gateway estimation, or be unavailable when neither source can provide complete prompt, completion, and total token counts.
+_Avoid_: metering
+
+**Usage Provenance**:
+The recorded source of a request's Usage: `reported`, `estimated`, or `unavailable`. Reported and estimated Usage each require complete prompt, completion, and total token counts; unavailable means the request kept its caller-visible outcome, but the gateway had neither complete provider-reported usage nor a successful estimator.
+_Avoid_: usage type, usage status, metering source
+
+**Usage Unavailable Reason**:
+A safe, bounded diagnostic code explaining why Usage Provenance is `unavailable`. It is operator-facing detail, not a raw tokenizer error, request excerpt, or response excerpt.
+_Avoid_: usage error, tokenizer error message, estimation detail
 
 **Rate Limit**:
 The gateway-enforced short-window allowance for a virtual key. It can limit requests per minute or tokens per minute; team-level limits are deferred.
@@ -155,3 +163,15 @@ _Avoid_: normalized request, canonical schema
 **Upstream Model Name**:
 The provider-specific model name sent in the proxied request body. It replaces the caller-facing gateway model before forwarding.
 _Avoid_: model, alias
+
+**Tokenizer**:
+The explicitly configured, allow-listed token counting mechanism used when the gateway estimates missing Usage for a model deployment.
+_Avoid_: token counter, encoder
+
+**Tokenizer Version**:
+The recorded tokenizer identity and implementation version used when estimated Usage is written for a Request Log. It lets operators understand which estimator produced historical token counts without making deployment configuration depend on implementation versions.
+_Avoid_: library version, estimation version
+
+**Operational API**:
+An admin-facing API that exposes safe gateway state and diagnostics to operators. Request Log operational APIs expose Usage Provenance, and request log detail also exposes Tokenizer Version for estimated Usage and Usage Unavailable Reason for unavailable Usage.
+_Avoid_: public API, caller API

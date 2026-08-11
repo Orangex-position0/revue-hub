@@ -31,6 +31,7 @@ use crate::config::{KeyCacheConfig, KeyCacheMode, RateLimitConfig, RateLimitMode
 type SecretResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 const TRACE_ID_HEADER: &str = "x-revue-trace-id";
 const MAX_PENDING_SSE_EVENT_BYTES: usize = 1024 * 1024;
+const TIKTOKEN_RS_VERSION: &str = "0.7.0";
 static LOG_PERSISTENCE_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -291,7 +292,8 @@ pub(crate) async fn stream_chat(
                     }
                 };
                 let record = pre_first_chunk.disarm();
-                let stream = Box::pin(StreamLogGuard::new(stream, first_chunk, record));
+                let input_text = request_input_text(&request);
+                let stream = Box::pin(StreamLogGuard::new(stream, first_chunk, record, input_text));
                 return Ok(
                     crate::usecases::chat_completion::ChatCompletionResult::Stream {
                         status,
@@ -772,7 +774,7 @@ pub(crate) async fn deployments(
     sqlx::query_as(
         r#"
         select d.id, d.provider_id, p.name as provider_name, d.upstream_model_name,
-               p.base_url, p.api_key_env_var
+               d.tokenizer_key, p.base_url, p.api_key_env_var
         from model_deployments d
         join providers p on p.id = d.provider_id
         where d.model_id = $1 and d.disabled = false and p.disabled = false
@@ -1071,7 +1073,7 @@ impl StreamLogRecord {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum StreamTerminal {
     Completed,
     UpstreamInterrupted { code: &'static str },
@@ -1133,7 +1135,10 @@ impl PreFirstChunkGuard {
 impl Drop for PreFirstChunkGuard {
     fn drop(&mut self) {
         if let Some(record) = self.record.take() {
-            record_later(record.into_record(StreamTerminal::CallerDisconnected, Usage::default()));
+            record_later(record.into_record(
+                StreamTerminal::CallerDisconnected,
+                Usage::unavailable(UsageUnavailableReason::IncompleteStream),
+            ));
         }
     }
 }
@@ -1164,6 +1169,8 @@ struct StreamLogGuard {
     record: Option<StreamLogRecord>,
     usage: Usage,
     observer: SseObserver,
+    input_text: String,
+    output_text: String,
     done_pending: bool,
     finished: bool,
 }
@@ -1173,6 +1180,7 @@ impl StreamLogGuard {
         upstream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
         first_chunk: Bytes,
         record: StreamLogRecord,
+        input_text: String,
     ) -> Self {
         Self {
             upstream: Box::pin(upstream),
@@ -1180,6 +1188,8 @@ impl StreamLogGuard {
             record: Some(record),
             usage: Usage::default(),
             observer: SseObserver::default(),
+            input_text,
+            output_text: String::new(),
             done_pending: false,
             finished: false,
         }
@@ -1187,7 +1197,14 @@ impl StreamLogGuard {
 
     fn finish(&mut self, terminal: StreamTerminal) {
         if let Some(record) = self.record.take() {
-            record_later(record.into_record(terminal, std::mem::take(&mut self.usage)));
+            let usage = Usage::for_stream_terminal(
+                terminal,
+                std::mem::take(&mut self.usage),
+                record.deployment.tokenizer_key.as_deref(),
+                &self.input_text,
+                &self.output_text,
+            );
+            record_later(record.into_record(terminal, usage));
         }
         self.finished = true;
     }
@@ -1219,7 +1236,12 @@ impl Stream for StreamLogGuard {
                 Some(Ok(bytes)) if bytes.is_empty() => continue,
                 Some(Ok(bytes)) => {
                     let mut usage = std::mem::take(&mut self.usage);
-                    if self.observer.observe(&bytes, &mut usage).is_err() {
+                    let this = self.as_mut().get_mut();
+                    if this
+                        .observer
+                        .observe(&bytes, &mut usage, &mut this.output_text)
+                        .is_err()
+                    {
                         self.usage = usage;
                         tracing::warn!(
                             max_pending_bytes = MAX_PENDING_SSE_EVENT_BYTES,
@@ -1271,7 +1293,12 @@ struct SseObserver {
 }
 
 impl SseObserver {
-    fn observe(&mut self, bytes: &Bytes, usage: &mut Usage) -> Result<(), ()> {
+    fn observe(
+        &mut self,
+        bytes: &Bytes,
+        usage: &mut Usage,
+        output_text: &mut String,
+    ) -> Result<(), ()> {
         if self.buffer.len().saturating_add(bytes.len()) > MAX_PENDING_SSE_EVENT_BYTES {
             self.buffer.clear();
             return Err(());
@@ -1296,8 +1323,9 @@ impl SseObserver {
             }
             if data == "[DONE]" {
                 self.done = true;
-            } else if !data.is_empty() {
-                usage.merge_sse_data(&data);
+            } else if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                usage.merge_sse_value(&value);
+                append_delta_text(output_text, &value);
             }
         }
         Ok(())
@@ -1400,9 +1428,11 @@ impl LogRecord {
         attempt_count: i32,
         routing_outcome: &'static str,
         deployment: &RouteDeployment,
+        request: &Value,
         body: &Value,
     ) -> Self {
         let base = base.with_routing(attempt_count, routing_outcome);
+        let usage = Usage::for_success(deployment.tokenizer_key.as_deref(), request, body);
         Self {
             pool: base.pool,
             trace_id: base.trace_id,
@@ -1421,7 +1451,7 @@ impl LogRecord {
             stream_interruption_class: None,
             error_code: None,
             error_message: None,
-            usage: Usage::from_body(body),
+            usage,
             attempts: Vec::new(),
         }
     }
@@ -1460,11 +1490,13 @@ impl LogRecord {
                 status_code, latency_ms, fallback_used, is_streaming, attempt_count, routing_outcome,
                 stream_outcome, stream_interruption_class, error_code, error_message,
                 prompt_tokens, completion_tokens, total_tokens,
+                usage_provenance, tokenizer_version, usage_unavailable_reason,
                 route_attempts_complete
             )
             values (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, true
+                $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+                $21, $22, $23, true
             )
             "#,
         )
@@ -1491,6 +1523,13 @@ impl LogRecord {
         .bind(self.usage.prompt_tokens)
         .bind(self.usage.completion_tokens)
         .bind(self.usage.total_tokens)
+        .bind(self.usage.provenance.as_str())
+        .bind(self.usage.tokenizer_version)
+        .bind(
+            self.usage
+                .unavailable_reason
+                .map(UsageUnavailableReason::as_str),
+        )
         .execute(&mut *transaction)
         .await?;
 
@@ -1527,31 +1566,228 @@ impl LogRecord {
     }
 }
 
-#[derive(Default)]
 struct Usage {
     prompt_tokens: Option<i32>,
     completion_tokens: Option<i32>,
     total_tokens: Option<i32>,
+    provenance: UsageProvenance,
+    tokenizer_version: Option<String>,
+    unavailable_reason: Option<UsageUnavailableReason>,
+}
+
+impl Default for Usage {
+    fn default() -> Self {
+        Self::unavailable(UsageUnavailableReason::MissingProviderUsage)
+    }
 }
 
 impl Usage {
-    fn from_body(body: &Value) -> Self {
+    fn for_success(tokenizer_key: Option<&str>, request: &Value, body: &Value) -> Self {
+        let reported = Self::from_provider_body(body);
+        if reported.provenance == UsageProvenance::Reported {
+            return reported;
+        }
+
+        let Some(tokenizer_key) = tokenizer_key else {
+            return Self::unavailable(UsageUnavailableReason::TokenizerUnavailable);
+        };
+
+        Self::estimate_from_text(
+            tokenizer_key,
+            &request_input_text(request),
+            &response_output_text(body),
+        )
+        .unwrap_or_else(Self::unavailable)
+    }
+
+    fn for_stream_terminal(
+        terminal: StreamTerminal,
+        usage: Self,
+        tokenizer_key: Option<&str>,
+        input_text: &str,
+        output_text: &str,
+    ) -> Self {
+        if usage.provenance == UsageProvenance::Reported {
+            return usage;
+        }
+        if terminal != StreamTerminal::Completed {
+            return Self::unavailable(UsageUnavailableReason::IncompleteStream);
+        }
+
+        let Some(tokenizer_key) = tokenizer_key else {
+            return Self::unavailable(UsageUnavailableReason::TokenizerUnavailable);
+        };
+
+        Self::estimate_from_text(tokenizer_key, input_text, output_text)
+            .unwrap_or_else(Self::unavailable)
+    }
+
+    fn from_provider_body(body: &Value) -> Self {
         let usage = &body["usage"];
-        Self {
-            prompt_tokens: token_value(usage, "prompt_tokens"),
-            completion_tokens: token_value(usage, "completion_tokens"),
-            total_tokens: token_value(usage, "total_tokens"),
+        let prompt_tokens = token_value(usage, "prompt_tokens");
+        let completion_tokens = token_value(usage, "completion_tokens");
+        let total_tokens = token_value(usage, "total_tokens");
+        match (prompt_tokens, completion_tokens, total_tokens) {
+            (Some(prompt_tokens), Some(completion_tokens), Some(total_tokens)) => Self {
+                prompt_tokens: Some(prompt_tokens),
+                completion_tokens: Some(completion_tokens),
+                total_tokens: Some(total_tokens),
+                provenance: UsageProvenance::Reported,
+                tokenizer_version: None,
+                unavailable_reason: None,
+            },
+            (None, None, None) => Self::unavailable(UsageUnavailableReason::MissingProviderUsage),
+            _ => Self::unavailable(UsageUnavailableReason::IncompleteProviderUsage),
         }
     }
 
-    fn merge_sse_data(&mut self, data: &str) {
-        let Ok(value) = serde_json::from_str::<Value>(data) else {
-            return;
-        };
-        let usage = Self::from_body(&value);
-        self.prompt_tokens = usage.prompt_tokens.or(self.prompt_tokens);
-        self.completion_tokens = usage.completion_tokens.or(self.completion_tokens);
-        self.total_tokens = usage.total_tokens.or(self.total_tokens);
+    fn unavailable(reason: UsageUnavailableReason) -> Self {
+        Self {
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            provenance: UsageProvenance::Unavailable,
+            tokenizer_version: None,
+            unavailable_reason: Some(reason),
+        }
+    }
+
+    fn estimate_from_text(
+        tokenizer_key: &str,
+        input_text: &str,
+        output_text: &str,
+    ) -> Result<Self, UsageUnavailableReason> {
+        let bpe = match tokenizer_key {
+            "cl100k_base" => tiktoken_rs::cl100k_base(),
+            "o200k_base" => tiktoken_rs::o200k_base(),
+            _ => return Err(UsageUnavailableReason::TokenizerUnavailable),
+        }
+        .map_err(|_| UsageUnavailableReason::EstimationFailed)?;
+
+        let prompt_tokens = i32::try_from(bpe.encode_with_special_tokens(input_text).len())
+            .map_err(|_| UsageUnavailableReason::EstimationFailed)?;
+        let completion_tokens = i32::try_from(bpe.encode_with_special_tokens(output_text).len())
+            .map_err(|_| UsageUnavailableReason::EstimationFailed)?;
+        let total_tokens = prompt_tokens
+            .checked_add(completion_tokens)
+            .ok_or(UsageUnavailableReason::EstimationFailed)?;
+
+        Ok(Self {
+            prompt_tokens: Some(prompt_tokens),
+            completion_tokens: Some(completion_tokens),
+            total_tokens: Some(total_tokens),
+            provenance: UsageProvenance::Estimated,
+            tokenizer_version: Some(format!("tiktoken-rs/{tokenizer_key}@{TIKTOKEN_RS_VERSION}")),
+            unavailable_reason: None,
+        })
+    }
+
+    fn merge_sse_value(&mut self, value: &Value) {
+        let usage = Self::from_provider_body(value);
+        let current_is_not_reported = self.provenance != UsageProvenance::Reported;
+        if usage.provenance == UsageProvenance::Reported || current_is_not_reported {
+            *self = usage;
+        }
+    }
+}
+
+/// Append the model-visible text of a message `content` value (string or text-part array).
+fn append_content_text(out: &mut String, content: &Value) {
+    match content {
+        Value::String(text) => out.push_str(text),
+        Value::Array(parts) => {
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    out.push_str(text);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Append tool-call `function.arguments` text from a message or stream delta holder.
+fn append_tool_call_arguments(out: &mut String, holder: &Value) {
+    if let Some(calls) = holder["tool_calls"].as_array() {
+        for call in calls {
+            if let Some(args) = call["function"]["arguments"].as_str() {
+                out.push_str(args);
+            }
+        }
+    }
+}
+
+/// Message content the gateway estimates input tokens from in a chat request.
+fn request_input_text(request: &Value) -> String {
+    let mut text = String::new();
+    if let Some(messages) = request["messages"].as_array() {
+        for message in messages {
+            append_content_text(&mut text, &message["content"]);
+        }
+    }
+    text
+}
+
+/// Assistant text the gateway estimates output tokens from in a non-streaming response body.
+fn response_output_text(body: &Value) -> String {
+    let mut text = String::new();
+    if let Some(choices) = body["choices"].as_array() {
+        if let Some(choice) = choices.first() {
+            let message = &choice["message"];
+            append_content_text(&mut text, &message["content"]);
+            append_tool_call_arguments(&mut text, message);
+        }
+    }
+    text
+}
+
+/// Append model-visible delta text from a streaming SSE data payload.
+fn append_delta_text(out: &mut String, data: &Value) {
+    if let Some(choices) = data["choices"].as_array() {
+        for choice in choices {
+            let delta = &choice["delta"];
+            append_content_text(out, &delta["content"]);
+            append_tool_call_arguments(out, delta);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum UsageProvenance {
+    Reported,
+    Estimated,
+    #[default]
+    Unavailable,
+}
+
+impl UsageProvenance {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Reported => "reported",
+            Self::Estimated => "estimated",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UsageUnavailableReason {
+    MissingProviderUsage,
+    IncompleteProviderUsage,
+    TokenizerUnavailable,
+    EstimationFailed,
+    IncompleteStream,
+}
+
+impl UsageUnavailableReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingProviderUsage => "missing_provider_usage",
+            Self::IncompleteProviderUsage => "incomplete_provider_usage",
+            Self::TokenizerUnavailable => "tokenizer_unavailable",
+            Self::EstimationFailed => "estimation_failed",
+            Self::IncompleteStream => "incomplete_stream",
+        }
     }
 }
 
@@ -1560,6 +1796,217 @@ fn token_value(value: &Value, name: &str) -> Option<i32> {
         .get(name)?
         .as_i64()
         .and_then(|value| i32::try_from(value).ok())
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::{
+        StreamTerminal, Usage, UsageProvenance, UsageUnavailableReason, append_delta_text,
+        request_input_text, response_output_text,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn complete_provider_usage_is_reported() {
+        let usage = Usage::from_provider_body(&json!({
+            "usage": {
+                "prompt_tokens": 3,
+                "completion_tokens": 5,
+                "total_tokens": 8
+            }
+        }));
+
+        assert_eq!(usage.prompt_tokens, Some(3));
+        assert_eq!(usage.completion_tokens, Some(5));
+        assert_eq!(usage.total_tokens, Some(8));
+        assert_eq!(usage.provenance, UsageProvenance::Reported);
+        assert_eq!(usage.tokenizer_version, None);
+        assert_eq!(usage.unavailable_reason, None);
+    }
+
+    #[test]
+    fn partial_provider_usage_is_not_recorded_as_token_counts() {
+        let usage = Usage::from_provider_body(&json!({
+            "usage": {
+                "prompt_tokens": 3,
+                "total_tokens": 8
+            }
+        }));
+
+        assert_eq!(usage.prompt_tokens, None);
+        assert_eq!(usage.completion_tokens, None);
+        assert_eq!(usage.total_tokens, None);
+        assert_eq!(usage.provenance, UsageProvenance::Unavailable);
+        assert_eq!(
+            usage.unavailable_reason,
+            Some(UsageUnavailableReason::IncompleteProviderUsage)
+        );
+    }
+
+    #[test]
+    fn streaming_usage_ignores_partial_events_before_complete_reported_usage() {
+        let mut usage = Usage::default();
+
+        usage.merge_sse_value(&json!({"usage": {"prompt_tokens": 3}}));
+        usage.merge_sse_value(&json!({"usage": {"completion_tokens": 5, "total_tokens": 8}}));
+        assert_eq!(usage.provenance, UsageProvenance::Unavailable);
+        assert_eq!(usage.prompt_tokens, None);
+        assert_eq!(usage.completion_tokens, None);
+        assert_eq!(usage.total_tokens, None);
+
+        usage.merge_sse_value(&json!({
+            "usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+        }));
+        assert_eq!(usage.provenance, UsageProvenance::Reported);
+        assert_eq!(usage.prompt_tokens, Some(3));
+        assert_eq!(usage.completion_tokens, Some(5));
+        assert_eq!(usage.total_tokens, Some(8));
+    }
+
+    #[test]
+    fn estimates_usage_with_configured_openai_family_tokenizer() {
+        let usage =
+            Usage::estimate_from_text("cl100k_base", "hello", "world").expect("tokenizer exists");
+
+        assert_eq!(usage.prompt_tokens, Some(1));
+        assert_eq!(usage.completion_tokens, Some(1));
+        assert_eq!(usage.total_tokens, Some(2));
+        assert_eq!(usage.provenance, UsageProvenance::Estimated);
+        assert_eq!(
+            usage.tokenizer_version.as_deref(),
+            Some("tiktoken-rs/cl100k_base@0.7.0")
+        );
+        assert_eq!(usage.unavailable_reason, None);
+    }
+
+    #[test]
+    fn rejects_unconfigured_tokenizer_keys() {
+        let usage = Usage::estimate_from_text("gpt-4o-mini", "hello", "world");
+
+        assert!(matches!(
+            usage,
+            Err(UsageUnavailableReason::TokenizerUnavailable)
+        ));
+    }
+
+    #[test]
+    fn estimates_from_message_content_not_json_envelope() {
+        let request = json!({
+            "model": "gpt-4o-mini",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hello world"}
+            ]
+        });
+        let body = json!({
+            "id": "chatcmpl-x",
+            "choices": [{"message": {"role": "assistant", "content": "hi there"}}]
+        });
+
+        let usage = Usage::for_success(Some("cl100k_base"), &request, &body);
+
+        let expected = Usage::estimate_from_text(
+            "cl100k_base",
+            &request_input_text(&request),
+            &response_output_text(&body),
+        )
+        .expect("tokenizer exists");
+        assert_eq!(usage.prompt_tokens, expected.prompt_tokens);
+        assert_eq!(usage.completion_tokens, expected.completion_tokens);
+        assert_eq!(usage.total_tokens, expected.total_tokens);
+        assert!(usage.prompt_tokens.is_some_and(|tokens| tokens > 0));
+        assert!(usage.completion_tokens.is_some_and(|tokens| tokens > 0));
+        assert_eq!(usage.provenance, UsageProvenance::Estimated);
+    }
+
+    #[test]
+    fn appends_streaming_delta_content_only() {
+        let mut output = String::new();
+        append_delta_text(
+            &mut output,
+            &json!({"choices": [{"delta": {"role": "assistant"}, "index": 0}]}),
+        );
+        append_delta_text(
+            &mut output,
+            &json!({"choices": [{"delta": {"content": "hello"}, "index": 0}]}),
+        );
+        append_delta_text(
+            &mut output,
+            &json!({"choices": [{"delta": {"content": " world"}, "index": 0}]}),
+        );
+        append_delta_text(
+            &mut output,
+            &json!({"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}),
+        );
+
+        assert_eq!(output, "hello world");
+    }
+
+    #[test]
+    fn extracts_text_content_parts_and_tool_call_arguments() {
+        let request = json!({
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "look at"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}
+                ]}
+            ]
+        });
+        let body = json!({
+            "choices": [{"message": {
+                "content": null,
+                "tool_calls": [
+                    {"function": {"name": "search", "arguments": "{\"q\":\"x\"}"}}
+                ]
+            }}]
+        });
+
+        assert_eq!(request_input_text(&request), "look at");
+        assert_eq!(response_output_text(&body), "{\"q\":\"x\"}");
+    }
+
+    #[test]
+    fn interrupted_stream_without_complete_usage_is_incomplete_stream() {
+        let usage = Usage::for_stream_terminal(
+            StreamTerminal::UpstreamInterrupted {
+                code: "upstream_read_failed",
+            },
+            Usage::default(),
+            Some("cl100k_base"),
+            "hi",
+            "partial",
+        );
+
+        assert_eq!(usage.provenance, UsageProvenance::Unavailable);
+        assert_eq!(
+            usage.unavailable_reason,
+            Some(UsageUnavailableReason::IncompleteStream)
+        );
+        assert_eq!(usage.prompt_tokens, None);
+        assert_eq!(usage.completion_tokens, None);
+    }
+
+    #[test]
+    fn interrupted_stream_keeps_reported_usage() {
+        let reported = Usage::from_provider_body(&json!({
+            "usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+        }));
+        let usage = Usage::for_stream_terminal(
+            StreamTerminal::UpstreamInterrupted {
+                code: "upstream_read_failed",
+            },
+            reported,
+            Some("cl100k_base"),
+            "",
+            "",
+        );
+
+        assert_eq!(usage.provenance, UsageProvenance::Reported);
+        assert_eq!(usage.prompt_tokens, Some(3));
+        assert_eq!(usage.completion_tokens, Some(5));
+        assert_eq!(usage.total_tokens, Some(8));
+        assert_eq!(usage.unavailable_reason, None);
+    }
 }
 
 pub(crate) enum ProviderResult {
@@ -1599,6 +2046,7 @@ pub(crate) struct RouteDeployment {
     provider_id: Uuid,
     provider_name: String,
     pub(crate) upstream_model_name: String,
+    tokenizer_key: Option<String>,
     base_url: String,
     api_key_env_var: String,
 }
@@ -1849,6 +2297,7 @@ mod route_attempt_unit_tests {
             provider_id: Uuid::now_v7(),
             provider_name: "primary-openai".to_owned(),
             upstream_model_name: "gpt-4o-mini-2024-07-18".to_owned(),
+            tokenizer_key: None,
             base_url: "https://provider.test/v1".to_owned(),
             api_key_env_var: "PROVIDER_KEY".to_owned(),
         };
@@ -1885,6 +2334,7 @@ mod route_attempt_unit_tests {
             provider_id: Uuid::now_v7(),
             provider_name: "primary-openai".to_owned(),
             upstream_model_name: "gpt-4o-mini-2024-07-18".to_owned(),
+            tokenizer_key: None,
             base_url: "https://provider.test/v1".to_owned(),
             api_key_env_var: "PROVIDER_KEY".to_owned(),
         };
@@ -1942,6 +2392,7 @@ mod route_attempt_unit_tests {
             provider_id: Uuid::now_v7(),
             provider_name: "primary-openai".to_owned(),
             upstream_model_name: "gpt-4o-mini-2024-07-18".to_owned(),
+            tokenizer_key: None,
             base_url: "https://provider.test/v1".to_owned(),
             api_key_env_var: "PROVIDER_KEY".to_owned(),
         };
@@ -2276,6 +2727,133 @@ mod tests {
         assert_eq!(attempts[0].2, None);
         assert_eq!(attempts[0].3, Some(200));
         assert!(!attempts[0].4);
+    }
+
+    #[tokio::test]
+    async fn estimates_missing_usage_when_deployment_has_tokenizer() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed usage estimation test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = upstream(
+            StatusCode::OK,
+            r#"{"id":"chatcmpl-estimated","choices":[{"message":{"role":"assistant","content":"world"}}]}"#,
+        )
+        .await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        set_deployment_tokenizer(&pool, fixture.model_id, "cl100k_base").await;
+
+        let response = router(pool.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", format!("Bearer {}", fixture.plaintext_key))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["id"], "chatcmpl-estimated");
+
+        let usage = latest_usage(&pool).await;
+        assert!(usage.prompt_tokens.is_some_and(|tokens| tokens > 0));
+        assert!(usage.completion_tokens.is_some_and(|tokens| tokens > 0));
+        assert_eq!(
+            usage.total_tokens,
+            Some(usage.prompt_tokens.unwrap() + usage.completion_tokens.unwrap())
+        );
+        assert_eq!(usage.provenance.as_deref(), Some("estimated"));
+        assert_eq!(
+            usage.tokenizer_version.as_deref(),
+            Some("tiktoken-rs/cl100k_base@0.7.0")
+        );
+        assert_eq!(usage.unavailable_reason, None);
+    }
+
+    #[tokio::test]
+    async fn records_unavailable_usage_when_tokenizer_is_not_configured() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed usage unavailable test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = upstream(StatusCode::OK, r#"{"id":"chatcmpl-no-usage"}"#).await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+
+        let response = chat_once(router(pool.clone()), &fixture.plaintext_key).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let usage = latest_usage(&pool).await;
+        assert_eq!(usage.prompt_tokens, None);
+        assert_eq!(usage.completion_tokens, None);
+        assert_eq!(usage.total_tokens, None);
+        assert_eq!(usage.provenance.as_deref(), Some("unavailable"));
+        assert_eq!(
+            usage.unavailable_reason.as_deref(),
+            Some("tokenizer_unavailable")
+        );
+    }
+
+    #[tokio::test]
+    async fn estimates_streaming_usage_from_delta_content_when_tokenizer_configured() {
+        let Some(pool) = integration_pool().await else {
+            eprintln!(
+                "skipping postgres-backed streaming estimation test; set REVUE_HUB_TEST_DATABASE_URL"
+            );
+            return;
+        };
+        let upstream = streaming_upstream(
+            StatusCode::OK,
+            &[
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"index\":0}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"index\":0}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\" world\"},\"index\":0}]}\n\n",
+                "data: [DONE]\n\n",
+            ],
+        )
+        .await;
+        let fixture = seed_route(&pool, &upstream, 10).await;
+        set_deployment_tokenizer(&pool, fixture.model_id, "cl100k_base").await;
+
+        let response = router(pool.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", format!("Bearer {}", fixture.plaintext_key))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+
+        let usage = latest_usage(&pool).await;
+        assert_eq!(usage.provenance.as_deref(), Some("estimated"));
+        assert_eq!(usage.prompt_tokens, Some(1));
+        assert_eq!(usage.completion_tokens, Some(2));
+        assert_eq!(usage.total_tokens, Some(3));
+        assert_eq!(
+            usage.tokenizer_version.as_deref(),
+            Some("tiktoken-rs/cl100k_base@0.7.0")
+        );
+        assert_eq!(usage.unavailable_reason, None);
     }
 
     #[tokio::test]
@@ -3692,6 +4270,15 @@ mod tests {
         .unwrap();
     }
 
+    async fn set_deployment_tokenizer(pool: &PgPool, model_id: Uuid, tokenizer_key: &str) {
+        sqlx::query("update model_deployments set tokenizer_key = $2 where model_id = $1")
+            .bind(model_id)
+            .bind(tokenizer_key)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
     async fn seed_request_tokens(pool: &PgPool, key_id: Uuid, model_id: Uuid, total_tokens: i32) {
         sqlx::query(
             r#"
@@ -3762,6 +4349,45 @@ mod tests {
         panic!("request log was not recorded");
     }
 
+    async fn latest_usage(pool: &PgPool) -> LatestUsage {
+        for _ in 0..80 {
+            if let Some(row) = sqlx::query_as::<
+                _,
+                (
+                    Option<i32>,
+                    Option<i32>,
+                    Option<i32>,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                ),
+            >(
+                r#"
+                select
+                    prompt_tokens, completion_tokens, total_tokens,
+                    usage_provenance, tokenizer_version, usage_unavailable_reason
+                from request_logs
+                order by created_at desc limit 1
+                "#,
+            )
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            {
+                return LatestUsage {
+                    prompt_tokens: row.0,
+                    completion_tokens: row.1,
+                    total_tokens: row.2,
+                    provenance: row.3,
+                    tokenizer_version: row.4,
+                    unavailable_reason: row.5,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("request log was not recorded");
+    }
+
     async fn route_attempts(
         pool: &PgPool,
         trace_id: Uuid,
@@ -3803,5 +4429,14 @@ mod tests {
         model_id: Uuid,
         provider_id: Uuid,
         plaintext_key: String,
+    }
+
+    struct LatestUsage {
+        prompt_tokens: Option<i32>,
+        completion_tokens: Option<i32>,
+        total_tokens: Option<i32>,
+        provenance: Option<String>,
+        tokenizer_version: Option<String>,
+        unavailable_reason: Option<String>,
     }
 }

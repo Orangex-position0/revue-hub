@@ -40,6 +40,7 @@ export interface ModelDeployment {
   provider_id: string
   provider_name?: string
   upstream_model_name: string
+  tokenizer_key?: 'o200k_base' | 'cl100k_base' | null
   priority: number
   disabled: boolean
 }
@@ -87,6 +88,9 @@ export interface RequestLog {
   prompt_tokens: number | null
   completion_tokens: number | null
   total_tokens: number | null
+  usage_provenance?: 'reported' | 'estimated' | 'unavailable' | null
+  tokenizer_version?: string | null
+  usage_unavailable_reason?: string | null
   created_at: string
 }
 
