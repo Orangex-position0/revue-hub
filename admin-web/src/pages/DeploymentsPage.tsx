@@ -27,6 +27,11 @@ const columns = [
     header: 'Upstream model',
     render: (row: ModelDeployment) => text(row.upstream_model_name),
   },
+  {
+    key: 'tokenizer',
+    header: 'Tokenizer',
+    render: (row: ModelDeployment) => text(row.tokenizer_key),
+  },
   { key: 'priority', header: 'Priority', render: (row: ModelDeployment) => number(row.priority) },
   {
     key: 'enabled',

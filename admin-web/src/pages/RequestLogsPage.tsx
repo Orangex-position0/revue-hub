@@ -84,6 +84,11 @@ export function RequestLogsPage({ onUnauthorized }: RequestLogsPageProps) {
     },
     { key: 'fallback', header: 'Fallback', render: (row: RequestLog) => bool(row.fallback_used) },
     { key: 'tokens', header: 'Tokens', render: (row: RequestLog) => number(row.total_tokens) },
+    {
+      key: 'usage',
+      header: 'Usage',
+      render: (row: RequestLog) => text(row.usage_provenance),
+    },
     { key: 'error', header: 'Error', render: (row: RequestLog) => text(row.error_code) },
     {
       key: 'actions',
@@ -398,6 +403,9 @@ function RequestLogDetail({ log, onClose }: { log: RequestLogDetailData; onClose
         <Detail label="Prompt tokens" value={log.prompt_tokens} />
         <Detail label="Completion tokens" value={log.completion_tokens} />
         <Detail label="Total tokens" value={log.total_tokens} />
+        <Detail label="Usage provenance" value={log.usage_provenance} />
+        <Detail label="Tokenizer version" value={log.tokenizer_version} />
+        <Detail label="Usage unavailable reason" value={log.usage_unavailable_reason} />
         <Detail label="Created" value={dateTime(log.created_at)} />
       </dl>
       <section className="route-attempts">

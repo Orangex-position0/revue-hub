@@ -227,7 +227,9 @@ async fn list_request_logs(
             l.route_attempts_complete,
             l.stream_outcome, l.stream_interruption_class,
             l.error_code, l.error_message,
-            l.prompt_tokens, l.completion_tokens, l.total_tokens, l.created_at
+            l.prompt_tokens, l.completion_tokens, l.total_tokens,
+            l.usage_provenance, null::text as tokenizer_version,
+            null::text as usage_unavailable_reason, l.created_at
         from request_logs l
         left join providers p on p.id = l.provider_id
         "#,
@@ -267,7 +269,9 @@ async fn get_request_log_by_trace(
             l.route_attempts_complete,
             l.stream_outcome, l.stream_interruption_class,
             l.error_code, l.error_message,
-            l.prompt_tokens, l.completion_tokens, l.total_tokens, l.created_at
+            l.prompt_tokens, l.completion_tokens, l.total_tokens,
+            l.usage_provenance, l.tokenizer_version, l.usage_unavailable_reason,
+            l.created_at
         from request_logs l
         left join providers p on p.id = l.provider_id
         where l.trace_id = $1
@@ -591,7 +595,7 @@ async fn list_deployments(
 
     let rows = sqlx::query_as(
         r#"
-        select id, model_id, provider_id, upstream_model_name, priority, disabled, created_at, updated_at
+        select id, model_id, provider_id, upstream_model_name, tokenizer_key, priority, disabled, created_at, updated_at
         from model_deployments
         order by model_id, priority, upstream_model_name
         "#,
@@ -866,6 +870,13 @@ pub(crate) fn validate_priority(value: i32) -> Result<(), AdminError> {
         return Err(AdminError::InvalidInput);
     }
     Ok(())
+}
+
+pub(crate) fn validate_tokenizer_key(value: Option<&str>) -> Result<(), AdminError> {
+    match value.map(str::trim) {
+        None | Some("") | Some("o200k_base") | Some("cl100k_base") => Ok(()),
+        _ => Err(AdminError::InvalidInput),
+    }
 }
 
 pub(crate) fn validate_key_kind(value: &str) -> Result<(), AdminError> {
@@ -1174,6 +1185,7 @@ pub(crate) struct ModelDeployment {
     model_id: Uuid,
     provider_id: Uuid,
     upstream_model_name: String,
+    tokenizer_key: Option<String>,
     priority: i32,
     disabled: bool,
     #[serde(with = "time::serde::rfc3339")]
@@ -1227,6 +1239,11 @@ struct RequestLog {
     prompt_tokens: Option<i32>,
     completion_tokens: Option<i32>,
     total_tokens: Option<i32>,
+    usage_provenance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tokenizer_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_unavailable_reason: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
 }
@@ -1443,6 +1460,7 @@ pub(crate) struct CreateDeploymentRequest {
     pub(crate) model_id: Uuid,
     pub(crate) provider_id: Uuid,
     pub(crate) upstream_model_name: String,
+    pub(crate) tokenizer_key: Option<String>,
     pub(crate) priority: i32,
 }
 
@@ -1452,6 +1470,7 @@ pub(crate) struct UpdateDeploymentRequest {
     pub(crate) model_id: Option<Uuid>,
     pub(crate) provider_id: Option<Uuid>,
     pub(crate) upstream_model_name: Option<String>,
+    pub(crate) tokenizer_key: Option<String>,
     pub(crate) priority: Option<i32>,
 }
 
@@ -2061,13 +2080,14 @@ mod tests {
             app.clone(),
             "/admin/api/model-deployments",
             &format!(
-                r#"{{"model_id":"{}","provider_id":"{}","upstream_model_name":"gpt-4o-mini","priority":10}}"#,
+                r#"{{"model_id":"{}","provider_id":"{}","upstream_model_name":"gpt-4o-mini","tokenizer_key":"cl100k_base","priority":10}}"#,
                 model["id"].as_str().unwrap(),
                 provider["id"].as_str().unwrap()
             ),
         )
         .await;
         assert_eq!(deployment["priority"], 10);
+        assert_eq!(deployment["tokenizer_key"], "cl100k_base");
 
         let (cookie, csrf_token) = sign_in(app.clone()).await;
         let response = app
@@ -2471,7 +2491,7 @@ mod tests {
         .await;
 
         sqlx::query(
-            "update request_logs set route_attempts_complete = true, attempt_count = 2, fallback_used = true, provider_id = $2 where id = $1",
+            "update request_logs set route_attempts_complete = true, attempt_count = 2, fallback_used = true, provider_id = $2, usage_provenance = 'estimated', tokenizer_version = 'tiktoken-rs/cl100k_base@0.7.0' where id = $1",
         )
         .bind(middle)
         .bind(provider_id)
@@ -2518,6 +2538,9 @@ mod tests {
         assert_eq!(page["data"][0]["attempt_count"], 2);
         assert_eq!(page["data"][0]["routing_outcome"], "primary_success");
         assert_eq!(page["data"][0]["route_attempts_complete"], true);
+        assert_eq!(page["data"][0]["usage_provenance"], "estimated");
+        assert!(page["data"][0].get("tokenizer_version").is_none());
+        assert!(page["data"][0].get("usage_unavailable_reason").is_none());
         assert!(page["data"][0].get("route_attempts").is_none());
 
         let trace_log = get_json(
@@ -2528,6 +2551,11 @@ mod tests {
         assert_eq!(trace_log["id"], middle.to_string());
         assert_eq!(trace_log["trace_id"], trace_id);
         assert_eq!(trace_log["provider_name"], "pagination-provider");
+        assert_eq!(
+            trace_log["tokenizer_version"],
+            "tiktoken-rs/cl100k_base@0.7.0"
+        );
+        assert!(trace_log.get("usage_unavailable_reason").is_none());
         assert_eq!(trace_log["route_attempts"].as_array().unwrap().len(), 2);
         assert_eq!(trace_log["route_attempts"][0]["attempt_order"], 1);
         assert_eq!(trace_log["route_attempts"][0]["outcome"], "failed");

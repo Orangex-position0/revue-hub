@@ -275,6 +275,7 @@ pub(crate) async fn execute(
                             "primary_success"
                         },
                         deployment,
+                        &request,
                         &body,
                     )
                     .with_attempts(attempts),
